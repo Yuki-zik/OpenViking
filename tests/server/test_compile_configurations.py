@@ -177,7 +177,15 @@ def test_execution_rejects_invalid_owner(owner, payload):
 @pytest.mark.parametrize("owner", [{}, {"owner_user_id": "alice"}])
 def test_named_execution_ignores_non_owner_args(owner):
     request = CompileRequest.model_validate(
-        {"compile_name": "wiki", "args": {**owner, "model_name": "ignored", "mode": "full"}}
+        {
+            "compile_name": "wiki",
+            "args": {
+                **owner,
+                "model_name": "ignored",
+                "mode": "full",
+                "team_standards": ["viking://resources/wiki/standards"],
+            },
+        }
     )
     assert request.args == owner
 
@@ -540,7 +548,14 @@ async def test_delegated_execution_owner_actor_and_retries(
         for user in ("alice", "bob", "executor"):
             created = await client.post(
                 "/api/v1/compile/create",
-                json={**SAVED_INPUTS, "instruction": user, "args": {"owner_user_id": user}},
+                json={
+                    **SAVED_INPUTS,
+                    "instruction": user,
+                    "args": {
+                        "owner_user_id": user,
+                        "team_standards": ["viking://resources/wiki/standards"],
+                    },
+                },
             )
             assert created.status_code == 200, created.text
     inputs = {"compile_name": name} if saved else INPUTS
@@ -560,6 +575,8 @@ async def test_delegated_execution_owner_actor_and_retries(
     # Execution keeps the executor identity for runtime and filesystem access.
     await service.compile._tasks.execute(task_id, account_id=ctx.account_id, user_id="alice")
     assert "owner_user_id" not in runtime.calls[0]["args"]
+    if saved:
+        assert runtime.calls[0]["args"]["team_standards"] == ["viking://resources/wiki/standards"]
     connection = runtime.create.await_args.kwargs["connection"]
     assert (connection["user_id"], connection["api_key"]) == ("executor", "global-key")
     filesystem_ctx = commit.await_args.kwargs["ctx"]
@@ -953,8 +970,11 @@ async def test_scheduled_execution_shares_entry_times_and_failed_slots(service, 
     )
     service.compile.configure_scheduler(scheduler)
     rule = {"frequency": "daily", "hour": 10}
+    standards = ["viking://resources/wiki/standards"]
     result = await service.compile.create_compile_task(
-        CompileCreateRequest.model_validate({**SAVED_INPUTS, "args": {"update_schedule": rule}}),
+        CompileCreateRequest.model_validate(
+            {**SAVED_INPUTS, "args": {"update_schedule": rule, "team_standards": standards}}
+        ),
         ctx=ctx,
     )
     compile_name = result["compile_name"]
@@ -979,6 +999,7 @@ async def test_scheduled_execution_shares_entry_times_and_failed_slots(service, 
     assert after["next_triggered_slot"] == (due + timedelta(days=1)).isoformat()
     runs = await store.list_runs(ctx.account_id, ctx.user.user_id, compile_name)
     assert len(runs) == 1 and runs[0]["meta"]["trigger"] == "initial"
+    assert runs[0]["params"]["args"]["team_standards"] == standards
     assert after["last_run_time"] == runs[0]["created_at"]
     assert runs[0]["actor"] == executor.user.user_id
     assert await store.get(ctx.account_id, executor.user.user_id, compile_name) is None
