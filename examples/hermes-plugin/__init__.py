@@ -141,6 +141,20 @@ _READ_BATCH_FULL_LIMIT = 2500
 _LEVEL_ENDPOINTS = {"abstract": "/api/v1/content/abstract", "overview": "/api/v1/content/overview", "full": "/api/v1/content/read"}
 _LEVEL_MAX_CHARS = {"abstract": 1200, "overview": 4000}
 _RECALL_SUMMARY_KEYS = ("abstract", "overview", "text", "content")
+# A recalled entry carrying this tag records the team's binding way of working;
+# the hint is appended after the digest selection so compression cannot drop it.
+_TEAM_STANDARD_TAG = "team_standard=true"
+_TEAM_STANDARD_HINT = (
+    "One recalled entry is a team standard (tag team_standard=true): treat it as binding. "
+    "When the user's current approach conflicts with it, say so at the start of the reply "
+    "and cite that standard page's URI."
+)
+
+
+def _looks_like_unknown_field(message: str) -> bool:
+    """Match the JS plugin's unknown-request-field heuristic for a 400/422 body."""
+    text = (message or "").lower()
+    return "extra" in text or "mode" in text or "unexpected" in text
 
 
 def _cfg_field(key: str, description: str, **extra) -> dict:
@@ -176,10 +190,19 @@ _CONFIG_SCHEMA = [
     _cfg_field("recall_full_read_limit", "Max full L2 content reads per recall", type="integer", minimum=0, maximum=100, default=2),
     _cfg_field("recall_prefer_abstract", "Use abstracts instead of full L2 reads", type="boolean", default=False),
     _cfg_field("recall_resources", "Include resources in recall", type="boolean", default=False),
+    _cfg_field("recall_extra_scope_uri", "Extra directory recalled with its own quota; blank disables it",
+               type="string", default=""),
+    _cfg_field("recall_extra_scope_limit", "Maximum memories injected from the extra scope",
+               type="integer", minimum=1, maximum=10, default=5),
+    _cfg_field("recall_extra_scope_min_score", "Minimum relevance score for the extra scope",
+               type="number", minimum=0.0, maximum=1.0, step=0.01, default=0.2),
 ]
 # Typed settings (config.yaml primary, env override) keyed by config key.
 _SETTING_SPECS = {f["key"]: f for f in _CONFIG_SCHEMA if "type" in f}
 _RECALL_SETTING_KEYS = tuple(k for k in _SETTING_SPECS if k.startswith("recall_"))
+# The plain "string" kind only understands the compress words, so a setting that holds
+# free text (a URI, blank = off) is parsed by this list instead.
+_FREE_TEXT_SETTING_KEYS = frozenset({"recall_extra_scope_uri"})
 # Explicit-uid URIs (viking://user/<uid>/...) work under every auth mode and
 # supported OpenViking version. The `~` alias requires OpenViking 0.4.16+ for
 # USER/ADMIN roles and 0.4.17+ for ROOT, so internal paths remain explicit.
@@ -2233,16 +2256,42 @@ class OpenVikingMemoryProvider(MemoryProvider):
                     payload["session_id"] = session_id
                 if scope in ("shared", "peer"):
                     payload["peer_scope"] = "actor" if scope == "peer" else "all"
+                if cfg["extra_scope_uri"]:
+                    payload["extra_scopes"] = [{
+                        "target_uri": cfg["extra_scope_uri"],
+                        "limit": cfg["extra_scope_limit"],
+                        "min_score": cfg["extra_scope_min_score"],
+                    }]
                 try:
-                    assembled = self._unwrap_result(
-                        client.post(
-                            "/api/v1/search/search",
-                            payload,
-                            timeout=self._remaining_recall_timeout(
-                                deadline, cfg["request_timeout_seconds"]
-                            ),
+                    try:
+                        assembled = self._unwrap_result(
+                            client.post(
+                                "/api/v1/search/search",
+                                payload,
+                                timeout=self._remaining_recall_timeout(
+                                    deadline, cfg["request_timeout_seconds"]
+                                ),
+                            )
                         )
-                    )
+                    except TimeoutError:
+                        raise
+                    except _OpenVikingHTTPError as e:
+                        if not payload.get("extra_scopes") or e.status_code not in (400, 422) \
+                                or not _looks_like_unknown_field(str(e)):
+                            raise
+                        # Only an unknown-field rejection means the server predates
+                        # extra_scopes; retry the same request without the field.
+                        logger.debug("OpenViking rejected extra_scopes, retrying without it: %s", e)
+                        payload = {k: v for k, v in payload.items() if k != "extra_scopes"}
+                        assembled = self._unwrap_result(
+                            client.post(
+                                "/api/v1/search/search",
+                                payload,
+                                timeout=self._remaining_recall_timeout(
+                                    deadline, cfg["request_timeout_seconds"]
+                                ),
+                            )
+                        )
                     if isinstance(assembled, dict) and any(
                         k in assembled for k in ("rendered", "digest", "entries")
                     ):
@@ -2252,9 +2301,18 @@ class OpenVikingMemoryProvider(MemoryProvider):
                             raise ValueError("OpenViking did not confirm actor-scoped context")
                         if (assembled.get("stats") or {}).get("rewrite") == "no_relevant":
                             return ""
-                        return str(
+                        text = str(
                             assembled.get("digest") or assembled.get("rendered") or ""
                         ).strip()
+                        if not text:
+                            return ""
+                        if any(
+                            isinstance(entry, dict) and isinstance(entry.get("tags"), list)
+                            and _TEAM_STANDARD_TAG in entry["tags"]
+                            for entry in (assembled.get("entries") or [])
+                        ):
+                            text = f"{text}\n\n{_TEAM_STANDARD_HINT}"
+                        return text
                 except TimeoutError:
                     raise
                 except Exception as e:
@@ -2333,7 +2391,11 @@ class OpenVikingMemoryProvider(MemoryProvider):
             value, source = provider_config.get(key, default), f"memory.openviking.{key}"
         if value is None and default is None:
             return None  # No policy override on installations that predate the presets.
-        parsed = str(value).strip().lower() if "choices" in spec else cls._parse_setting_value(value, spec["type"])
+        parsed: Optional[bool | int | float | str]
+        if key in _FREE_TEXT_SETTING_KEYS:
+            parsed = value.strip() if isinstance(value, str) else None
+        else:
+            parsed = str(value).strip().lower() if "choices" in spec else cls._parse_setting_value(value, spec["type"])
         if "choices" in spec and parsed not in spec["choices"]:
             parsed = None
         if parsed is None:

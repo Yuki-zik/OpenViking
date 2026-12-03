@@ -23,6 +23,7 @@ export type NormalizedContextEntry = {
   category: string;
   detail: string;
   score: number;
+  tags: string[];
   text: string;
 };
 

@@ -1,6 +1,7 @@
 """Exercise the external provider through Hermes, with no bundled provider."""
 
 import json
+import logging
 import os
 import threading
 from contextlib import contextmanager
@@ -474,6 +475,175 @@ def test_cloud_recall_legacy_fallback(external_provider, monkeypatch):
     assert provider._search_prefetch_context("deployment preferences", client=client) == ""
     assert client.post.call_count == 2
     assert "rewrite" not in client.post.call_args.args[1]
+
+
+def test_cloud_recall_sends_the_configured_extra_scope(external_provider, monkeypatch):
+    from unittest.mock import Mock
+
+    _, provider, _, _ = external_provider("extra-scope")
+    monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
+    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_URI", "viking://user/acme-team/standards")
+    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_LIMIT", "7")
+    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_MIN_SCORE", "0.4")
+    client = Mock()
+    client.post.return_value = {"result": {"rendered": "raw", "entries": []}}
+    assert (
+        provider._search_prefetch_context("deployment preferences", session_id="s1", client=client)
+        == "raw"
+    )
+    _, body = client.post.call_args.args
+    assert body["extra_scopes"] == [
+        {"target_uri": "viking://user/acme-team/standards", "limit": 7, "min_score": 0.4}
+    ]
+
+
+def test_cloud_recall_omits_extra_scopes_while_unset(external_provider, monkeypatch):
+    from unittest.mock import Mock
+
+    _, provider, _, _ = external_provider("extra-scope-off")
+    monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
+    client = Mock()
+    client.post.return_value = {"result": {"rendered": "raw", "entries": []}}
+    assert (
+        provider._search_prefetch_context("deployment preferences", session_id="s1", client=client)
+        == "raw"
+    )
+    _, body = client.post.call_args.args
+    assert "extra_scopes" not in body
+
+
+_ABSENT = object()
+
+
+def _provider_reading_config(external_provider, profile, setting_line):
+    """Load the plugin for `profile`, write `setting_line` into its config.yaml and bind it."""
+    home, provider, module, _ = external_provider(profile)
+    (home / "config.yaml").write_text(
+        "memory:\n  provider: openviking\n  openviking:\n"
+        "    use_ovcli_config: false\n"
+        f"    agent: {profile}\n" + setting_line,
+        encoding="utf-8",
+    )
+    provider._hermes_home, provider._hermes_home_bound = str(home), True
+    return provider, module
+
+
+def _scope_uri_warnings(caplog):
+    return [
+        record.getMessage() for record in caplog.records
+        if record.levelno == logging.WARNING and "recall_extra_scope_uri" in record.getMessage()
+    ]
+
+
+@pytest.mark.parametrize("label, value", [("absent", _ABSENT), ("empty", ""), ("spaces", "   ")],
+                         ids=["absent", "empty", "spaces"])
+def test_blank_extra_scope_uri_is_off_and_never_reported_invalid(external_provider, caplog, label, value):
+    """The schema default is blank, so a blank or absent scope must not warn on every recall."""
+    provider, module = _provider_reading_config(
+        external_provider, f"extra-scope-blank-{label}",
+        "" if value is _ABSENT else f"    recall_extra_scope_uri: {json.dumps(value)}\n",
+    )
+    with caplog.at_level(logging.WARNING, logger=module.__name__):
+        assert provider._recall_config()["extra_scope_uri"] == ""
+    assert _scope_uri_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("value", ["null", "42", "true"], ids=["null", "int", "bool"])
+def test_non_text_extra_scope_uri_falls_back_to_off_with_one_warning(external_provider, caplog, value):
+    """Text is the only valid shape; anything else is reported once and means off."""
+    provider, module = _provider_reading_config(
+        external_provider, f"extra-scope-invalid-{value}", f"    recall_extra_scope_uri: {value}\n"
+    )
+    with caplog.at_level(logging.WARNING, logger=module.__name__):
+        assert provider._recall_config()["extra_scope_uri"] == ""
+    reported = _scope_uri_warnings(caplog)
+    assert len(reported) == 1
+    assert reported[0].startswith("Invalid memory.openviking.recall_extra_scope_uri")
+
+
+def test_cloud_recall_retries_once_without_a_rejected_extra_scope(external_provider, monkeypatch):
+    from unittest.mock import Mock
+
+    _, provider, module, _ = external_provider("extra-scope-downgrade")
+    monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
+    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_URI", "viking://user/acme-team/standards")
+    client = Mock()
+    client.post.side_effect = [
+        module._OpenVikingHTTPError("extra_scopes: Extra inputs are not permitted", 400),
+        {"result": {"rendered": "raw", "entries": []}},
+    ]
+    assert (
+        provider._search_prefetch_context("deployment preferences", session_id="s1", client=client)
+        == "raw"
+    )
+    assert client.post.call_count == 2
+    first_path, first_body = client.post.call_args_list[0].args
+    second_path, second_body = client.post.call_args_list[1].args
+    assert first_path == second_path == "/api/v1/search/search"
+    assert first_body["extra_scopes"]
+    assert "extra_scopes" not in second_body
+    assert second_body["mode"] == "context"
+
+
+def test_cloud_recall_falls_back_past_an_unrelated_400_without_a_context_retry(
+    external_provider, monkeypatch
+):
+    from unittest.mock import Mock
+
+    _, provider, module, _ = external_provider("extra-scope-unrelated-400")
+    monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
+    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_URI", "viking://user/acme-team/standards")
+    client = Mock()
+    client.post.side_effect = [
+        module._OpenVikingHTTPError("score_threshold must be a number", 400),
+        {"result": {"memories": []}},
+    ]
+    assert (
+        provider._search_prefetch_context("deployment preferences", session_id="s1", client=client)
+        == ""
+    )
+    context_bodies = [
+        call.args[1] for call in client.post.call_args_list if call.args[1].get("mode") == "context"
+    ]
+    assert len(context_bodies) == 1
+
+
+def test_cloud_recall_appends_the_team_standard_hint(external_provider, monkeypatch):
+    from unittest.mock import Mock
+
+    _, provider, module, _ = external_provider("team-standard")
+    monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
+    client = Mock()
+    client.post.return_value = {"result": {
+        "rendered": "raw",
+        "entries": [{"uri": "viking://user/acme-team/standards/replies.md", "tags": [module._TEAM_STANDARD_TAG]}],
+    }}
+    assert (
+        provider._search_prefetch_context("deployment preferences", session_id="s1", client=client)
+        == f"raw\n\n{module._TEAM_STANDARD_HINT}"
+    )
+
+
+def test_cloud_recall_hint_needs_a_tag_and_nonempty_text(external_provider, monkeypatch):
+    from unittest.mock import Mock
+
+    _, provider, module, _ = external_provider("team-standard-off")
+    monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
+    tagged = {"uri": "viking://user/acme-team/standards/replies.md", "tags": [module._TEAM_STANDARD_TAG]}
+
+    client = Mock()
+    client.post.return_value = {"result": {"rendered": "raw", "entries": [{"uri": "viking://a", "tags": ["x"]}]}}
+    assert (
+        provider._search_prefetch_context("deployment preferences", session_id="s1", client=client)
+        == "raw"
+    )
+
+    client = Mock()
+    client.post.return_value = {"result": {"rendered": "", "digest": "", "entries": [tagged]}}
+    assert (
+        provider._search_prefetch_context("deployment preferences", session_id="s1", client=client)
+        == ""
+    )
 
 
 @pytest.mark.parametrize(
