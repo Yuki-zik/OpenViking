@@ -14,6 +14,8 @@ DEFAULT_COMPILE_INSTRUCTION = (
     "Follow the loaded Skill's instructions to transform the provided source materials "
     "into the outputs required by the Skill."
 )
+MAX_TEAM_STANDARDS = 50
+MAX_TEAM_STANDARD_URI_CHARS = 512
 COMPILE_STAGING_ROOT = "__compile_staging__"
 COMPILE_OUTPUT_ROOT = f"{COMPILE_STAGING_ROOT}/output"
 COMPILE_DRAFT_ROOT = f"{COMPILE_STAGING_ROOT}/drafts"
@@ -76,6 +78,8 @@ class SanitizedCompileRequest(BaseModel):
     skill: str
     # The OV service freezes the directory plan before submitting this execution.
     changes: dict[str, Any] | None = None
+    # Team standard documents whose text the compiled outputs must copy verbatim.
+    team_standards: list[str] | None = None
 
 
 def has_directory_plan(changes: dict[str, Any] | None) -> bool:
@@ -290,6 +294,8 @@ __all__ = [
     "CompileSessionRequest",
     "CompileTask",
     "DEFAULT_COMPILE_INSTRUCTION",
+    "MAX_TEAM_STANDARDS",
+    "MAX_TEAM_STANDARD_URI_CHARS",
     "OKF_VERSION",
     "SanitizedCompileRequest",
     "TERMINAL_STATUSES",

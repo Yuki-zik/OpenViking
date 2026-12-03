@@ -48,6 +48,8 @@ from vikingbot.compile.models import (
     COMPILE_DRAFT_ROOT,
     COMPILE_STAGING_ROOT,
     DEFAULT_COMPILE_INSTRUCTION,
+    MAX_TEAM_STANDARD_URI_CHARS,
+    MAX_TEAM_STANDARDS,
     TERMINAL_STATUSES,
     CompileAccepted,
     CompileErrorInfo,
@@ -549,6 +551,28 @@ class BotCompileService:
                     "Unavailable snapshots require full execution",
                     stage="queued",
                 )
+        raw_standards = args.get("team_standards")
+        team_standards: list[str] | None = None
+        if raw_standards is not None:
+            if not isinstance(raw_standards, list):
+                raise CompileFailure(
+                    "INVALID_ARGUMENT",
+                    "args.team_standards must be a list of document URIs",
+                    stage="queued",
+                )
+            team_standards = [
+                value.strip() if isinstance(value, str) else "" for value in raw_standards
+            ]
+            if len(team_standards) > MAX_TEAM_STANDARDS or any(
+                not value or len(value) > MAX_TEAM_STANDARD_URI_CHARS for value in team_standards
+            ):
+                raise CompileFailure(
+                    "INVALID_ARGUMENT",
+                    "args.team_standards entries must be non-empty URIs of at most "
+                    f"{MAX_TEAM_STANDARD_URI_CHARS} characters, at most {MAX_TEAM_STANDARDS} "
+                    "per task",
+                    stage="queued",
+                )
         raw_sources = [str(value).strip() for value in request.from_]
         if not raw_sources or any(not value for value in raw_sources):
             raise CompileFailure(
@@ -612,7 +636,8 @@ class BotCompileService:
                 "instruction": instruction or DEFAULT_COMPILE_INSTRUCTION,
                 "skill": canonical_skill,
                 "changes": changes,
-            }
+            },
+            team_standards=team_standards or None,
         )
 
     @staticmethod
@@ -1857,6 +1882,11 @@ class BotCompileService:
                 "from": request.from_,
                 "to": request.to,
                 "skill": request.skill,
+                **(
+                    {"team_standards": request.team_standards}
+                    if request.team_standards
+                    else {}
+                ),
                 **(
                     {
                         "source_batches": [

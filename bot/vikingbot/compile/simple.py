@@ -272,6 +272,8 @@ async def run(loop, client, request, sources, skill, session_key, connection, sa
         "skill_uri": request.skill,
         "skill": skill,
     }
+    if request.team_standards:
+        assignment["team_standards"] = request.team_standards
     registry = ToolRegistry(config=loop.config)
     roots = [*sources, request.skill, request.to]
     for reader in (VikingListTool, VikingMultiReadTool, VikingGlobTool, VikingGrepTool):
