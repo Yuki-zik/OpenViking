@@ -568,8 +568,13 @@ def test_cloud_recall_retries_once_without_a_rejected_extra_scope(external_provi
     monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
     monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_URI", "viking://user/acme-team/standards")
     client = Mock()
+    # Kernel-shaped: loc names extra_scopes, pydantic type extra_forbidden.
     client.post.side_effect = [
-        module._OpenVikingHTTPError("extra_scopes: Extra inputs are not permitted", 400),
+        module._OpenVikingHTTPError(
+            "INVALID_ARGUMENT: Invalid request parameters: body.extra_scopes: "
+            "Extra inputs are not permitted",
+            400,
+        ),
         {"result": {"rendered": "raw", "entries": []}},
     ]
     assert (
@@ -583,6 +588,56 @@ def test_cloud_recall_retries_once_without_a_rejected_extra_scope(external_provi
     assert first_body["extra_scopes"]
     assert "extra_scopes" not in second_body
     assert second_body["mode"] == "context"
+
+    # The downgrade is remembered for the rest of the process: the next recall
+    # skips the field instead of paying the failed request again.
+    later = Mock()
+    later.post.return_value = {"result": {"rendered": "raw", "entries": []}}
+    assert (
+        provider._search_prefetch_context("deployment preferences", session_id="s1", client=later)
+        == "raw"
+    )
+    later.post.assert_called_once()
+    later_path, later_body = later.post.call_args.args
+    assert later_path == "/api/v1/search/search"
+    assert "extra_scopes" not in later_body
+
+
+def test_cloud_recall_keeps_a_rejected_extra_scope_value_failing(external_provider, monkeypatch):
+    from unittest.mock import Mock
+
+    _, provider, module, _ = external_provider("extra-scope-bad-value")
+    monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
+    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_URI", "viking://user/acme-team/standards")
+    client = Mock()
+    # Same kernel shape and the same `body.extra_scopes...` location as the
+    # unknown field, but the marker names a rejected value: a configuration
+    # error, not a downgrade.
+    client.post.side_effect = [
+        module._OpenVikingHTTPError(
+            "INVALID_ARGUMENT: Invalid request parameters: body.extra_scopes.0.target_uri: "
+            "Value error, target URI is not reachable",
+            400,
+        ),
+        {"result": {"memories": []}},
+        {"result": {"rendered": "raw", "entries": []}},
+    ]
+    assert (
+        provider._search_prefetch_context("deployment preferences", session_id="s1", client=client)
+        == ""
+    )
+    context_bodies = [
+        call.args[1] for call in client.post.call_args_list if call.args[1].get("mode") == "context"
+    ]
+    assert len(context_bodies) == 1
+    assert context_bodies[0]["extra_scopes"]
+    # No downgrade was remembered: the next recall still sends the scope.
+    assert provider._search_prefetch_context("deployment preferences", session_id="s1", client=client)
+    context_bodies = [
+        call.args[1] for call in client.post.call_args_list if call.args[1].get("mode") == "context"
+    ]
+    assert len(context_bodies) == 2
+    assert context_bodies[1]["extra_scopes"]
 
 
 def test_cloud_recall_falls_back_past_an_unrelated_400_without_a_context_retry(

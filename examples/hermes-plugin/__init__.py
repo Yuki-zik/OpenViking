@@ -151,10 +151,15 @@ _TEAM_STANDARD_HINT = (
 )
 
 
-def _looks_like_unknown_field(message: str) -> bool:
-    """Match the JS plugin's unknown-request-field heuristic for a 400/422 body."""
+def _looks_like_extra_scopes_unknown_field(message: str) -> bool:
+    """The kernel marks an unknown request field with type ``extra_forbidden``
+    (pydantic's "Extra inputs are not permitted") and locates it under
+    ``extra_scopes``. A rejected value inside the payload names the same
+    location without the marker — a configuration error, not a downgrade."""
     text = (message or "").lower()
-    return "extra" in text or "mode" in text or "unexpected" in text
+    return "extra_scopes" in text and (
+        "extra_forbidden" in text or "extra inputs are not permitted" in text
+    )
 
 
 def _cfg_field(key: str, description: str, **extra) -> dict:
@@ -1684,6 +1689,10 @@ class OpenVikingMemoryProvider(MemoryProvider):
         # initialize() from the host's agent_context.
         self._agent_context = "primary"
         self._writes_enabled = True
+        # Set once the server rejects extra_scopes as an unknown field: later
+        # recalls on this provider skip the field instead of paying the failed
+        # request again.
+        self._extra_scopes_downgraded = False
 
     @property
     def name(self) -> str:
@@ -2256,7 +2265,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
                     payload["session_id"] = session_id
                 if scope in ("shared", "peer"):
                     payload["peer_scope"] = "actor" if scope == "peer" else "all"
-                if cfg["extra_scope_uri"]:
+                if cfg["extra_scope_uri"] and not self._extra_scopes_downgraded:
                     payload["extra_scopes"] = [{
                         "target_uri": cfg["extra_scope_uri"],
                         "limit": cfg["extra_scope_limit"],
@@ -2277,10 +2286,10 @@ class OpenVikingMemoryProvider(MemoryProvider):
                         raise
                     except _OpenVikingHTTPError as e:
                         if not payload.get("extra_scopes") or e.status_code not in (400, 422) \
-                                or not _looks_like_unknown_field(str(e)):
+                                or not _looks_like_extra_scopes_unknown_field(str(e)):
                             raise
-                        # Only an unknown-field rejection means the server predates
-                        # extra_scopes; retry the same request without the field.
+                        # Unknown field: remember the downgrade so later recalls skip the field.
+                        self._extra_scopes_downgraded = True
                         logger.debug("OpenViking rejected extra_scopes, retrying without it: %s", e)
                         payload = {k: v for k, v in payload.items() if k != "extra_scopes"}
                         assembled = self._unwrap_result(
