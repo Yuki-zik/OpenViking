@@ -590,6 +590,7 @@ Settings that apply only to some integrations:
 - `OPENVIKING_COMMIT_TURN_THRESHOLD`: Cursor, Kimi Code, CodeBuddy Code, and Qoder CLI. TRAE, TRAE CN, ZCode, and Antigravity commit every turn.
 - `OPENVIKING_WRITE_PATH_ASYNC`: Claude Code, Codex, ZCode, and Antigravity.
 - `OPENVIKING_RECALL_COMPRESS=client`: Claude Code and Codex. `server` and `auto` work for every integration listed under [Recall digest](#recall-digest).
+- The extra-scope recall settings (`OPENVIKING_RECALL_EXTRA_SCOPE_URI`, `OPENVIKING_RECALL_EXTRA_SCOPE_LIMIT`, `OPENVIKING_RECALL_EXTRA_SCOPE_MIN_SCORE`): every integration built on the shared plugin code, plus the Hermes external plugin; see [Tune recall latency](./19-recall-tuning.md#recall-from-an-extra-scope).
 - The workspace files, the `ovcli.conf` `plugin` section, `OPENVIKING_RECALL_DEDUP_TURNS`, `OPENVIKING_RECALL_QUERY_EXPANSION`, `OPENVIKING_PEER_SOURCE`, and the skill catalog settings: every integration built on the shared plugin code, not OpenClaw or Hermes.
 
 <a id="_3-7-additional-ux-comparison"></a>

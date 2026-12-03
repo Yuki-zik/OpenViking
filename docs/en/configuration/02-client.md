@@ -154,6 +154,8 @@ Resolution order, highest first: environment variables → the [workspace layers
 
 Memory plugins using the shared configuration loader read this section. See the corresponding [integration guide](../agent-integrations/01-overview.md) for supported fields and defaults. `ov-memory-doctor` prints what it resolved and warns about keys it does not recognise, naming the closest real one.
 
+Recall runs on `recallLimit` (`OPENVIKING_RECALL_LIMIT`) and `scoreThreshold` (`OPENVIKING_SCORE_THRESHOLD`) unless told otherwise; `recallExtraScopeUri` with `recallExtraScopeLimit` and `recallExtraScopeMinScore` (`OPENVIKING_RECALL_EXTRA_SCOPE_URI`, `OPENVIKING_RECALL_EXTRA_SCOPE_LIMIT`, `OPENVIKING_RECALL_EXTRA_SCOPE_MIN_SCORE`) recalls one extra directory with its own quota. What these knobs do is in [Tune recall latency](../agent-integrations/19-recall-tuning.md#recall-from-an-extra-scope).
+
 ## Workspace Configuration
 
 A repository can carry its own plugin settings, so the memory behavior of a project travels with the checkout instead of living in each contributor's home directory. Two files sit under the workspace root, and a third layer is kept per machine:

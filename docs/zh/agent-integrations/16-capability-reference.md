@@ -588,6 +588,7 @@ Claude Code 和 Codex 默认 `auto`，其他集成默认 `off`。支持服务端
 - `OPENVIKING_COMMIT_TURN_THRESHOLD`：Cursor、Kimi Code、CodeBuddy Code 和 Qoder CLI。TRAE、TRAE CN、ZCode 和 Antigravity 每轮都提交。
 - `OPENVIKING_WRITE_PATH_ASYNC`：Claude Code、Codex、ZCode 和 Antigravity。
 - `OPENVIKING_RECALL_COMPRESS=client`：Claude Code 和 Codex。`server` 和 `auto` 适用于[召回摘要](#召回摘要)中列出的所有集成。
+- 额外召回目录相关设置（`OPENVIKING_RECALL_EXTRA_SCOPE_URI`、`OPENVIKING_RECALL_EXTRA_SCOPE_LIMIT`、`OPENVIKING_RECALL_EXTRA_SCOPE_MIN_SCORE`）：所有基于共享插件代码的集成，以及 Hermes 外部插件；见[调整召回延迟](./19-recall-tuning.md#从额外目录召回)。
 - 工作区文件、`ovcli.conf` 的 `plugin` 段、`OPENVIKING_RECALL_DEDUP_TURNS`、`OPENVIKING_RECALL_QUERY_EXPANSION`、`OPENVIKING_PEER_SOURCE` 和 skill 清单相关设置：所有基于共享插件代码的集成，不包括 OpenClaw 和 Hermes。
 
 <a id="_3-7-附加-ux-对照"></a>

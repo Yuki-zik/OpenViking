@@ -151,6 +151,8 @@ export OPENVIKING_CLI_CONFIG_FILE=/path/to/ovcli.conf
 
 采用共享配置加载器的记忆插件会读取这一段；各宿主支持的字段和默认值见对应的 [集成文档](../agent-integrations/01-overview.md)。`ov-memory-doctor` 会打印它解析到的结果，并对不认识的键给出告警和最接近的正确键名。
 
+召回默认按 `recallLimit`（`OPENVIKING_RECALL_LIMIT`）和 `scoreThreshold`（`OPENVIKING_SCORE_THRESHOLD`）执行；`recallExtraScopeUri` 与 `recallExtraScopeLimit`、`recallExtraScopeMinScore`（`OPENVIKING_RECALL_EXTRA_SCOPE_URI`、`OPENVIKING_RECALL_EXTRA_SCOPE_LIMIT`、`OPENVIKING_RECALL_EXTRA_SCOPE_MIN_SCORE`）会额外召回一个拥有独立配额的目录。这些配置的行为见[调整召回延迟](../agent-integrations/19-recall-tuning.md#从额外目录召回)。
+
 ## 工作区配置
 
 仓库可以自带插件配置，这样项目的记忆行为跟着代码走，而不是散落在每位协作者的 home 目录里。工作区根目录下有两个文件，另有一层按机器保存：
