@@ -482,9 +482,16 @@ def test_cloud_recall_sends_the_configured_extra_scope(external_provider, monkey
 
     _, provider, _, _ = external_provider("extra-scope")
     monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
-    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_URI", "viking://user/acme-team/standards")
-    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_LIMIT", "7")
-    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_MIN_SCORE", "0.4")
+    monkeypatch.setenv(
+        "OPENVIKING_RECALL_EXTRA_SCOPES",
+        json.dumps([
+            {
+                "type": "TEAM_EXPERIENCE",
+                "uri": "viking://resources/team-experiences/",
+                "quota": 7,
+            }
+        ]),
+    )
     client = Mock()
     client.post.return_value = {"result": {"rendered": "raw", "entries": []}}
     assert (
@@ -493,8 +500,28 @@ def test_cloud_recall_sends_the_configured_extra_scope(external_provider, monkey
     )
     _, body = client.post.call_args.args
     assert body["extra_scopes"] == [
-        {"target_uri": "viking://user/acme-team/standards", "limit": 7, "min_score": 0.4}
+        {
+            "type": "TEAM_EXPERIENCE",
+            "target_uri": "viking://resources/team-experiences/",
+            "limit": 7,
+        }
     ]
+
+
+def test_cloud_recall_sends_empty_list_when_explicitly_disabled(external_provider, monkeypatch):
+    from unittest.mock import Mock
+
+    _, provider, _, _ = external_provider("extra-scope-disabled")
+    monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
+    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPES", "[]")
+    client = Mock()
+    client.post.return_value = {"result": {"rendered": "raw", "entries": []}}
+    assert (
+        provider._search_prefetch_context("deployment preferences", session_id="s1", client=client)
+        == "raw"
+    )
+    _, body = client.post.call_args.args
+    assert body["extra_scopes"] == []
 
 
 def test_cloud_recall_omits_extra_scopes_while_unset(external_provider, monkeypatch):
@@ -528,37 +555,39 @@ def _provider_reading_config(external_provider, profile, setting_line):
     return provider, module
 
 
-def _scope_uri_warnings(caplog):
+def _scope_warnings(caplog):
     return [
         record.getMessage() for record in caplog.records
-        if record.levelno == logging.WARNING and "recall_extra_scope_uri" in record.getMessage()
+        if record.levelno == logging.WARNING and "recall_extra_scopes" in record.getMessage()
     ]
 
 
-@pytest.mark.parametrize("label, value", [("absent", _ABSENT), ("empty", ""), ("spaces", "   ")],
-                         ids=["absent", "empty", "spaces"])
-def test_blank_extra_scope_uri_is_off_and_never_reported_invalid(external_provider, caplog, label, value):
-    """The schema default is blank, so a blank or absent scope must not warn on every recall."""
-    provider, module = _provider_reading_config(
-        external_provider, f"extra-scope-blank-{label}",
-        "" if value is _ABSENT else f"    recall_extra_scope_uri: {json.dumps(value)}\n",
-    )
+def test_absent_extra_scopes_defaults_to_none_without_warning(external_provider, caplog):
+    provider, module = _provider_reading_config(external_provider, "extra-scopes-absent", "")
     with caplog.at_level(logging.WARNING, logger=module.__name__):
-        assert provider._recall_config()["extra_scope_uri"] == ""
-    assert _scope_uri_warnings(caplog) == []
+        assert provider._recall_config()["extra_scopes"] is None
+    assert _scope_warnings(caplog) == []
 
 
-@pytest.mark.parametrize("value", ["null", "42", "true"], ids=["null", "int", "bool"])
-def test_non_text_extra_scope_uri_falls_back_to_off_with_one_warning(external_provider, caplog, value):
-    """Text is the only valid shape; anything else is reported once and means off."""
+def test_explicit_empty_extra_scopes_disables_without_warning(external_provider, caplog):
     provider, module = _provider_reading_config(
-        external_provider, f"extra-scope-invalid-{value}", f"    recall_extra_scope_uri: {value}\n"
+        external_provider, "extra-scopes-empty", "    recall_extra_scopes: []\n"
     )
     with caplog.at_level(logging.WARNING, logger=module.__name__):
-        assert provider._recall_config()["extra_scope_uri"] == ""
-    reported = _scope_uri_warnings(caplog)
+        assert provider._recall_config()["extra_scopes"] == []
+    assert _scope_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("value", ["42", "true"], ids=["int", "bool"])
+def test_invalid_extra_scopes_falls_back_to_none_with_one_warning(external_provider, caplog, value):
+    provider, module = _provider_reading_config(
+        external_provider, f"extra-scopes-invalid-{value}", f"    recall_extra_scopes: {value}\n"
+    )
+    with caplog.at_level(logging.WARNING, logger=module.__name__):
+        assert provider._recall_config()["extra_scopes"] is None
+    reported = _scope_warnings(caplog)
     assert len(reported) == 1
-    assert reported[0].startswith("Invalid memory.openviking.recall_extra_scope_uri")
+    assert reported[0].startswith("Invalid memory.openviking.recall_extra_scopes")
 
 
 def test_cloud_recall_retries_once_without_a_rejected_extra_scope(external_provider, monkeypatch):
@@ -566,7 +595,10 @@ def test_cloud_recall_retries_once_without_a_rejected_extra_scope(external_provi
 
     _, provider, module, _ = external_provider("extra-scope-downgrade")
     monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
-    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_URI", "viking://user/acme-team/standards")
+    monkeypatch.setenv(
+        "OPENVIKING_RECALL_EXTRA_SCOPES",
+        json.dumps([{"type": "TEAM_EXPERIENCE", "uri": "viking://user/acme-team/standards"}]),
+    )
     client = Mock()
     # Kernel-shaped: loc names extra_scopes, pydantic type extra_forbidden.
     client.post.side_effect = [
@@ -608,7 +640,10 @@ def test_cloud_recall_keeps_a_rejected_extra_scope_value_failing(external_provid
 
     _, provider, module, _ = external_provider("extra-scope-bad-value")
     monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
-    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_URI", "viking://user/acme-team/standards")
+    monkeypatch.setenv(
+        "OPENVIKING_RECALL_EXTRA_SCOPES",
+        json.dumps([{"type": "TEAM_EXPERIENCE", "uri": "viking://user/acme-team/standards"}]),
+    )
     client = Mock()
     # Same kernel shape and the same `body.extra_scopes...` location as the
     # unknown field, but the marker names a rejected value: a configuration
@@ -647,7 +682,10 @@ def test_cloud_recall_falls_back_past_an_unrelated_400_without_a_context_retry(
 
     _, provider, module, _ = external_provider("extra-scope-unrelated-400")
     monkeypatch.setenv("OPENVIKING_RECALL_COMPRESS", "server")
-    monkeypatch.setenv("OPENVIKING_RECALL_EXTRA_SCOPE_URI", "viking://user/acme-team/standards")
+    monkeypatch.setenv(
+        "OPENVIKING_RECALL_EXTRA_SCOPES",
+        json.dumps([{"type": "TEAM_EXPERIENCE", "uri": "viking://user/acme-team/standards"}]),
+    )
     client = Mock()
     client.post.side_effect = [
         module._OpenVikingHTTPError("score_threshold must be a number", 400),

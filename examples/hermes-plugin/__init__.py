@@ -162,6 +162,42 @@ def _looks_like_extra_scopes_unknown_field(message: str) -> bool:
     )
 
 
+def _parse_extra_scopes_setting(raw) -> Optional[list[dict]]:
+    """Parse ``recall_extra_scopes`` (None = omit, [] = disable, [...] = override)."""
+    if raw is None:
+        return None
+    items = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            items = json.loads(stripped)
+        except ValueError:
+            return None
+    if not isinstance(items, list):
+        return None
+    scopes: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        target_uri = str(item.get("uri") or item.get("target_uri") or "").strip()
+        if not target_uri:
+            continue
+        scope: dict = {"target_uri": target_uri}
+        scope_type = str(item.get("type") or "").strip()
+        if scope_type:
+            scope["type"] = scope_type
+        raw_quota = item.get("quota") if item.get("quota") is not None else item.get("limit")
+        if raw_quota is not None and not isinstance(raw_quota, bool):
+            try:
+                scope["limit"] = max(1, min(10, int(raw_quota)))
+            except (TypeError, ValueError):
+                pass
+        scopes.append(scope)
+    return scopes
+
+
 def _cfg_field(key: str, description: str, **extra) -> dict:
     return {"key": key, "description": description, **extra, "env_var": f"OPENVIKING_{key.upper()}"}
 
@@ -195,19 +231,17 @@ _CONFIG_SCHEMA = [
     _cfg_field("recall_full_read_limit", "Max full L2 content reads per recall", type="integer", minimum=0, maximum=100, default=2),
     _cfg_field("recall_prefer_abstract", "Use abstracts instead of full L2 reads", type="boolean", default=False),
     _cfg_field("recall_resources", "Include resources in recall", type="boolean", default=False),
-    _cfg_field("recall_extra_scope_uri", "Extra directory recalled with its own quota; blank disables it",
-               type="string", default=""),
-    _cfg_field("recall_extra_scope_limit", "Maximum memories injected from the extra scope",
-               type="integer", minimum=1, maximum=10, default=5),
-    _cfg_field("recall_extra_scope_min_score", "Minimum relevance score for the extra scope",
-               type="number", minimum=0.0, maximum=1.0, step=0.01, default=0.2),
+    _cfg_field(
+        "recall_extra_scopes",
+        "Optional list of auxiliary recall scopes ({type, uri, quota?}); None omits field, [] disables",
+        type="array",
+        default=None,
+    ),
 ]
 # Typed settings (config.yaml primary, env override) keyed by config key.
 _SETTING_SPECS = {f["key"]: f for f in _CONFIG_SCHEMA if "type" in f}
 _RECALL_SETTING_KEYS = tuple(k for k in _SETTING_SPECS if k.startswith("recall_"))
-# The plain "string" kind only understands the compress words, so a setting that holds
-# free text (a URI, blank = off) is parsed by this list instead.
-_FREE_TEXT_SETTING_KEYS = frozenset({"recall_extra_scope_uri"})
+_EXTRA_SCOPES_SETTING_KEYS = frozenset({"recall_extra_scopes"})
 # Explicit-uid URIs (viking://user/<uid>/...) work under every auth mode and
 # supported OpenViking version. The `~` alias requires OpenViking 0.4.16+ for
 # USER/ADMIN roles and 0.4.17+ for ROOT, so internal paths remain explicit.
@@ -2265,12 +2299,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
                     payload["session_id"] = session_id
                 if scope in ("shared", "peer"):
                     payload["peer_scope"] = "actor" if scope == "peer" else "all"
-                if cfg["extra_scope_uri"] and not self._extra_scopes_downgraded:
-                    payload["extra_scopes"] = [{
-                        "target_uri": cfg["extra_scope_uri"],
-                        "limit": cfg["extra_scope_limit"],
-                        "min_score": cfg["extra_scope_min_score"],
-                    }]
+                if cfg["extra_scopes"] is not None and not self._extra_scopes_downgraded:
+                    payload["extra_scopes"] = cfg["extra_scopes"]
                 try:
                     try:
                         assembled = self._unwrap_result(
@@ -2285,7 +2315,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
                     except TimeoutError:
                         raise
                     except _OpenVikingHTTPError as e:
-                        if not payload.get("extra_scopes") or e.status_code not in (400, 422) \
+                        if "extra_scopes" not in payload or e.status_code not in (400, 422) \
                                 or not _looks_like_extra_scopes_unknown_field(str(e)):
                             raise
                         # Unknown field: remember the downgrade so later recalls skip the field.
@@ -2400,9 +2430,9 @@ class OpenVikingMemoryProvider(MemoryProvider):
             value, source = provider_config.get(key, default), f"memory.openviking.{key}"
         if value is None and default is None:
             return None  # No policy override on installations that predate the presets.
-        parsed: Optional[bool | int | float | str]
-        if key in _FREE_TEXT_SETTING_KEYS:
-            parsed = value.strip() if isinstance(value, str) else None
+        parsed: Optional[bool | int | float | str | list]
+        if key in _EXTRA_SCOPES_SETTING_KEYS:
+            parsed = _parse_extra_scopes_setting(value)
         else:
             parsed = str(value).strip().lower() if "choices" in spec else cls._parse_setting_value(value, spec["type"])
         if "choices" in spec and parsed not in spec["choices"]:
