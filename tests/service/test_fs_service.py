@@ -798,10 +798,7 @@ async def test_listing_loads_file_abstracts_after_filtering_and_pagination(
         )
 
     def fake_stat(path, **_kwargs):
-        if path == "/local/default/resources":
-            return {"name": "resources", "isDir": True, "size": 0, "mode": 0o755, "modTime": ""}
-        name = path.rsplit("/", 1)[-1]
-        return {"name": name, "isDir": False, "size": 10, "mode": 0o644, "modTime": ""}
+        return {"name": path.rsplit("/", 1)[-1], "isDir": path == "/local/default/resources"}
 
     selected = entries[2 if tags else 1]
     lookup = AsyncMock(return_value={selected["uri"]: "Indexed file summary"})
@@ -1026,38 +1023,15 @@ async def test_tagged_grep_reuses_tags_returned_by_viking_fs(request_context):
 
 @pytest.mark.asyncio
 async def test_ls_filters_and_paginates_before_reading_summaries(request_context, monkeypatch):
-    stat_map = {
-        "/local/default/resources": {
-            "name": "resources",
-            "isDir": True,
-            "size": 0,
-            "mode": 0o755,
-            "modTime": "",
-        },
-        "/local/default/resources/alpha": {
-            "name": "alpha",
-            "isDir": True,
-            "size": 0,
-            "mode": 0o755,
-            "modTime": "",
-        },
-        "/local/default/resources/docs": {
-            "name": "docs",
-            "isDir": True,
-            "size": 0,
-            "mode": 0o755,
-            "modTime": "",
-        },
-        "/local/default/resources/d.md": {
-            "name": "d.md",
-            "isDir": False,
-            "size": 10,
-            "mode": 0o644,
-            "modTime": "",
-        },
-    }
     ls_original = AsyncMock(side_effect=AssertionError("tagged ls should query vector index first"))
-    viking_fs = VikingFS(agfs=SimpleNamespace(stat=lambda path, **_kw: stat_map[path]))
+    viking_fs = VikingFS(
+        agfs=SimpleNamespace(
+            stat=lambda path, **_kw: {
+                "name": path.rsplit("/", 1)[-1],
+                "isDir": not path.endswith(".md"),
+            }
+        )
+    )
     monkeypatch.setattr(viking_fs, "_ensure_access", AsyncMock())
     monkeypatch.setattr(viking_fs, "_ls_original", ls_original)
     summary = AsyncMock(
@@ -1127,30 +1101,11 @@ async def test_tree_projects_directory_tags_before_pagination_and_summaries(
     request_context, monkeypatch
 ):
     directory = {"uri": "viking://resources/docs", "isDir": True}
-    stat_map = {
-        "/local/default/resources": {
-            "name": "resources",
-            "isDir": True,
-            "size": 0,
-            "mode": 0o755,
-            "modTime": "",
-        },
-        "/local/default/resources/alpha": {
-            "name": "alpha",
-            "isDir": True,
-            "size": 0,
-            "mode": 0o755,
-            "modTime": "",
-        },
-        "/local/default/resources/docs": {
-            "name": "docs",
-            "isDir": True,
-            "size": 0,
-            "mode": 0o755,
-            "modTime": "",
-        },
-    }
-    viking_fs = VikingFS(agfs=SimpleNamespace(stat=lambda path, **_kw: stat_map[path]))
+    viking_fs = VikingFS(
+        agfs=SimpleNamespace(
+            stat=lambda path, **_kw: {"name": path.rsplit("/", 1)[-1], "isDir": True}
+        )
+    )
     tree_mock = AsyncMock(side_effect=AssertionError("tagged tree should query vector index first"))
     monkeypatch.setattr(viking_fs, "tree", tree_mock)
     summary = AsyncMock(

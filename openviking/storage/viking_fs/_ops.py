@@ -508,29 +508,12 @@ class _OpsMixin:
                 )
             prepared_vectors = None
             if maintain_vectors:
-                vector_manifest = [
-                    entry
-                    for entry in manifest
-                    if entry.is_dir
-                    or entry.source_path.rsplit("/", 1)[-1] not in ABSTRACT_OVERVIEW_FILENAMES
-                ]
                 prepared_vectors = await self._prepare_vector_store_uris(
                     old_uri,
                     new_uri,
                     recursive=is_dir,
                     ctx=copy_ctx,
-                    **(
-                        {
-                            "source_uris": [entry.source_uri for entry in vector_manifest],
-                            "source_expected_levels": {
-                                entry.source_uri: {0, 1} if entry.is_dir else {2}
-                                for entry in vector_manifest
-                            },
-                            "target_exists": manifest[0].target_exists if manifest else True,
-                        }
-                        if is_dir
-                        else {}
-                    ),
+                    **self._dir_vector_transfer_kwargs(manifest, is_dir),
                 )
             files_created = await self._copy_agfs_entry(
                 old_path,
@@ -611,6 +594,25 @@ class _OpsMixin:
         record_existing_copy_target(uri)
         return True
 
+    @staticmethod
+    def _dir_vector_transfer_kwargs(
+        manifest: tuple[_TransferEntry, ...], is_dir: bool
+    ) -> Dict[str, Any]:
+        if not is_dir:
+            return {}
+        vector_entries = [
+            e
+            for e in manifest
+            if e.is_dir or e.source_path.rsplit("/", 1)[-1] not in ABSTRACT_OVERVIEW_FILENAMES
+        ]
+        return {
+            "source_uris": [e.source_uri for e in vector_entries],
+            "source_expected_levels": {
+                e.source_uri: {0, 1} if e.is_dir else {2} for e in vector_entries
+            },
+            "target_exists": manifest[0].target_exists if manifest else True,
+        }
+
     async def _prepare_transfer_entries(
         self,
         old_uri: str,
@@ -623,25 +625,13 @@ class _OpsMixin:
         """Validate all affected entries under the lease before the first content write."""
         entries: List[_TransferEntry] = []
         real_ctx = self._ctx_or_default(ctx)
-        # Keep per-path namespace checks inline (no I/O) and batch any ACL lookups once.
+        # Keep per-path namespace checks inline (no I/O) and batch any move ACL lookups once.
         namespace_ctx = replace(real_ctx, bypass_acl=True)
-        need_move_acl = move and not real_ctx.bypass_acl
-        manage_acl_uris: List[str] = []
-        read_acl_uris: List[str] = []
-        write_acl_uris: List[str] = []
-
-        async def list_existing_target_children(target_path: str) -> Dict[str, bool]:
-            try:
-                raw_children = await self._async_agfs.ls(target_path)
-            except Exception as exc:
-                if is_not_found_error(exc):
-                    return {}
-                raise
-            return {
-                name: bool(child.get("isDir", False))
-                for child in raw_children
-                if (name := child.get("name", "")) and name not in (".", "..")
-            }
+        acl_uris: Dict[AclAction, List[str]] = (
+            {AclAction.MANAGE: [], AclAction.READ: [], AclAction.WRITE: []}
+            if move and not real_ctx.bypass_acl
+            else {}
+        )
 
         async def visit(
             source: str,
@@ -656,20 +646,19 @@ class _OpsMixin:
                 stat = await self._async_agfs.stat(source_path)
                 if bool(stat.get("isDir", False)) != directory:
                     raise InvalidArgumentError(f"transfer source type changed: {source}")
-            if move:
-                if directory or source != old_uri:
-                    await self._ensure_access(source, namespace_ctx, action=AclAction.MANAGE)
-                    if need_move_acl:
-                        manage_acl_uris.append(source)
+            if move and (directory or source != old_uri):
+                await self._ensure_access(source, namespace_ctx, action=AclAction.MANAGE)
+                if acl_uris:
+                    acl_uris[AclAction.MANAGE].append(source)
             if not move or source != old_uri:
                 await self._ensure_copy_source_access(
                     source, recursive=directory, ctx=namespace_ctx
                 )
-                if need_move_acl:
-                    read_acl_uris.append(source)
+                if acl_uris:
+                    acl_uris[AclAction.READ].append(source)
             await self._ensure_access(target, namespace_ctx, action=AclAction.WRITE)
-            if need_move_acl:
-                write_acl_uris.append(target)
+            if acl_uris:
+                acl_uris[AclAction.WRITE].append(target)
             target_path = self._uri_to_path(target, ctx=ctx)
             if is_root:
                 target_exists = await self._ensure_transfer_target_type(
@@ -686,9 +675,17 @@ class _OpsMixin:
                 _TransferEntry(source, target, source_path, target_path, directory, target_exists)
             )
             if directory:
-                existing_target_children = (
-                    await list_existing_target_children(target_path) if target_exists else {}
-                )
+                existing_target_children: Dict[str, bool] = {}
+                if target_exists:
+                    try:
+                        existing_target_children = {
+                            name: bool(c.get("isDir", False))
+                            for c in await self._async_agfs.ls(target_path)
+                            if (name := c.get("name", "")) and name not in (".", "..")
+                        }
+                    except Exception as exc:
+                        if not is_not_found_error(exc):
+                            raise
                 # Match the copy traversal exactly; user content can use names
                 # that the namespace listing API hides, such as tasks/_system.
                 for entry in await self._async_agfs.ls(source_path):
@@ -704,13 +701,9 @@ class _OpsMixin:
                     )
 
         await visit(old_uri, new_uri, is_dir, is_root=True, target_known_type=None)
-        if need_move_acl:
-            if manage_acl_uris:
-                await self._ensure_access_many(manage_acl_uris, real_ctx, action=AclAction.MANAGE)
-            if read_acl_uris:
-                await self._ensure_access_many(read_acl_uris, real_ctx, action=AclAction.READ)
-            if write_acl_uris:
-                await self._ensure_access_many(write_acl_uris, real_ctx, action=AclAction.WRITE)
+        for action, uris in acl_uris.items():
+            if uris:
+                await self._ensure_access_many(uris, real_ctx, action=action)
         return tuple(entries)
 
     async def _ensure_copy_source_access(
@@ -924,29 +917,12 @@ class _OpsMixin:
             uris_to_move = [entry.source_uri for entry in manifest]
             prepared_vectors = None
             if vector_mode == "transfer":
-                vector_manifest = [
-                    entry
-                    for entry in manifest
-                    if entry.is_dir
-                    or entry.source_path.rsplit("/", 1)[-1] not in ABSTRACT_OVERVIEW_FILENAMES
-                ]
                 prepared_vectors = await self._prepare_vector_store_uris(
                     old_uri,
                     new_uri,
                     recursive=is_dir,
                     ctx=ctx,
-                    **(
-                        {
-                            "source_uris": [entry.source_uri for entry in vector_manifest],
-                            "source_expected_levels": {
-                                entry.source_uri: {0, 1} if entry.is_dir else {2}
-                                for entry in vector_manifest
-                            },
-                            "target_exists": manifest[0].target_exists if manifest else True,
-                        }
-                        if is_dir
-                        else {}
-                    ),
+                    **self._dir_vector_transfer_kwargs(manifest, is_dir),
                 )
 
             # Check if it's temp directory (files already encrypted)
@@ -2686,59 +2662,36 @@ class _OpsMixin:
             ):
                 count_targets.append((i, entry_uri))
 
-        async def _populate_counts() -> None:
-            if not count_targets or vector_store is None:
-                return
+        async def _fetch_count(item: tuple[int, str]) -> None:
+            idx, target_uri = item
+            try:
+                entries[idx]["count"] = await vector_store.count(
+                    filter=And([PathScope("uri", target_uri, depth=-1), Eq("level", 2)]),
+                    ctx=real_ctx,
+                )
+            except Exception as e:
+                logger.debug(
+                    "Failed to count nodes for %s: %s",
+                    safe_uri_for_log(str(target_uri)),
+                    type(e).__name__,
+                )
 
-            async def _fetch_count(item: tuple[int, str]) -> tuple[int, Optional[int]]:
-                idx, target_uri = item
-                try:
-                    value = await vector_store.count(
-                        filter=And(
-                            [
-                                PathScope("uri", target_uri, depth=-1),
-                                Eq("level", 2),
-                            ]
-                        ),
-                        ctx=real_ctx,
-                    )
-                    return idx, value
-                except Exception as e:
-                    logger.debug(
-                        "Failed to count nodes for %s: %s",
-                        safe_uri_for_log(str(target_uri)),
-                        type(e).__name__,
-                    )
-                    return idx, None
+        async def _fetch_lock(item: tuple[int, str]) -> None:
+            idx, target_path = item
+            try:
+                entries[idx]["isLocked"] = await self._is_path_locked_async(target_path)
+            except Exception:
+                entries[idx]["isLocked"] = False
 
-            for idx, value in await bounded_map(
-                count_targets, _fetch_count, concurrency=FILE_TASK_CONCURRENCY
-            ):
-                if value is not None:
-                    entries[idx]["count"] = value
-
-        async def _populate_locks() -> None:
-            if not lock_paths:
-                return
-
-            async def _fetch_lock(item: tuple[int, str]) -> tuple[int, bool]:
-                idx, target_path = item
-                try:
-                    return idx, await self._is_path_locked_async(target_path)
-                except Exception:
-                    return idx, False
-
-            for idx, locked in await bounded_map(
-                lock_paths, _fetch_lock, concurrency=FILE_TASK_CONCURRENCY
-            ):
-                entries[idx]["isLocked"] = locked
-
-        if count_targets and lock_paths:
-            await asyncio.gather(_populate_counts(), _populate_locks())
-        elif count_targets:
-            await _populate_counts()
-        elif lock_paths:
-            await _populate_locks()
+        tasks = []
+        if count_targets and vector_store is not None:
+            tasks.append(
+                bounded_map(count_targets, _fetch_count, concurrency=FILE_TASK_CONCURRENCY)
+            )
+        if lock_paths:
+            tasks.append(bounded_map(lock_paths, _fetch_lock, concurrency=FILE_TASK_CONCURRENCY))
+        if tasks:
+            await asyncio.gather(*tasks)
 
     def _try_uri_to_path(self, uri: str, ctx: Optional[RequestContext] = None) -> Optional[str]:
         """Best-effort URI to path conversion; returns None on failure."""

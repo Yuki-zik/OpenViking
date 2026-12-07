@@ -542,10 +542,6 @@ class _SingleAccountBackend:
             payload.pop("content", None)
         return payload
 
-    def _prepare_update_payloads(self, data_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Prepare a batch of strict partial updates in one worker-thread handoff."""
-        return [self._prepare_update_payload(data) for data in data_list]
-
     def _validate_vector_dimension(self, vector) -> None:
         if vector is not None and self.vector_dim and len(vector) != self.vector_dim:
             raise ValueError(
@@ -839,12 +835,10 @@ class _SingleAccountBackend:
                     )
                 payloads.append(payload)
 
-            if len(payloads) == 1:
-                prepared = [
-                    await self._async_adapter.run(self._prepare_update_payload, payloads[0])
-                ]
-            else:
-                prepared = await self._async_adapter.run(self._prepare_update_payloads, payloads)
+            prepared = await self._async_adapter.run(
+                lambda items: [self._prepare_update_payload(item) for item in items],
+                payloads,
+            )
             ids = await self._async_adapter.call(
                 "update_data", prepared, **self._partition_kwargs()
             )
@@ -1654,13 +1648,7 @@ class VikingVectorIndexBackend:
 
     async def update(self, data: Dict[str, Any], *, ctx: RequestContext) -> UpdateResult:
         """Strict update path. The target record must already exist."""
-        data = {key: value for key, value in data.items() if key not in ACL_CONTEXT_FIELDS}
-        logger.debug("uri=%s", type(data.get("uri", "")).__name__)
-        backend = await self._get_backend_for_context(ctx)
-        logger.debug("Using backend for account_id=%s", short_hash(str(ctx.account_id)))
-        result = await backend.update(data)
-        logger.debug("Vector update completed result_type=%s", type(result).__name__)
-        return result
+        return await self.update_many([data], ctx=ctx)
 
     async def update_many(
         self, data_list: List[Dict[str, Any]], *, ctx: RequestContext
@@ -1734,14 +1722,16 @@ class VikingVectorIndexBackend:
         backend = await self._get_backend_for_context(ctx)
         return await backend.fetch_by_uri(uri)
 
-    @staticmethod
-    def _build_search_tag_updates(
+    async def _apply_search_tag_updates(
+        self,
         records: Sequence[Dict[str, Any]],
         tags: List[str],
         *,
         mode: str,
-    ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """Compute partial tag patches and updated views without fetching full vectors."""
+        ctx: RequestContext,
+        raise_on_failure: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Compute partial tag patches without fetching full vectors and persist via update_many."""
         from openviking.utils.tags import merge_search_tags
 
         patches: List[Dict[str, Any]] = []
@@ -1773,7 +1763,14 @@ class VikingVectorIndexBackend:
                 continue
             patches.append({"id": record_id_str, "search_tags": next_tags})
             updated_records.append({**record, "search_tags": next_tags})
-        return patches, updated_records
+        if not patches:
+            return []
+        result = await self.update_many(patches, ctx=ctx)
+        if not result.ok:
+            if raise_on_failure:
+                raise RuntimeError(raise_on_failure)
+            return []
+        return updated_records
 
     async def update_search_tags(
         self,
@@ -1798,20 +1795,15 @@ class VikingVectorIndexBackend:
                 output_fields=SEARCH_TAG_UPDATE_OUTPUT_FIELDS,
                 ctx=ctx,
             )
-
-        if not records:
-            return []
-
-        patches, updated_records = self._build_search_tag_updates(records, tags, mode=mode)
-        if not patches:
-            return []
-
-        result = await self.update_many(patches, ctx=ctx)
-        if not result.ok:
-            if levels is not None:
-                raise RuntimeError("Failed to update directory search tags")
-            return []
-        return updated_records
+        return await self._apply_search_tag_updates(
+            records,
+            tags,
+            mode=mode,
+            ctx=ctx,
+            raise_on_failure="Failed to update directory search tags"
+            if levels is not None
+            else None,
+        )
 
     async def update_search_tags_batch(
         self,
@@ -1819,83 +1811,48 @@ class VikingVectorIndexBackend:
         tags: List[str],
         *,
         mode: str,
-        scope_uri: Optional[str] = None,
+        scope_uri: str,
         ctx: RequestContext,
     ) -> List[Dict[str, Any]]:
-        """Update search tags across multiple targets using bulk scroll + update_many."""
+        """Update search tags across a directory subtree using scroll + update_many."""
         if mode not in {"replace", "append"}:
             raise ValueError(f"unsupported tag mode: {mode}")
         if not targets:
             return []
 
-        raw_records: List[Dict[str, Any]] = []
-        if scope_uri is not None:
-            scope_filter = Or([Eq("uri", scope_uri), PathScope("uri", scope_uri, depth=-1)])
-            cursor: Optional[str] = None
-            while True:
-                page, cursor = await self.scroll(
-                    filter=scope_filter,
-                    limit=500,
-                    cursor=cursor,
-                    output_fields=SEARCH_TAG_UPDATE_OUTPUT_FIELDS,
-                    ctx=ctx,
-                )
-                raw_records.extend(page)
-                if cursor is None:
-                    break
-        else:
-            target_uris = list(dict.fromkeys(uri for uri, _ in targets))
-            for start in range(0, len(target_uris), 100):
-                chunk = target_uris[start : start + 100]
-                cursor = None
-                chunk_filter = (
-                    Eq("uri", chunk[0])
-                    if len(chunk) == 1
-                    else Or([Eq("uri", item_uri) for item_uri in chunk])
-                )
-                while True:
-                    page, cursor = await self.scroll(
-                        filter=chunk_filter,
-                        limit=500,
-                        cursor=cursor,
-                        output_fields=SEARCH_TAG_UPDATE_OUTPUT_FIELDS,
-                        ctx=ctx,
-                    )
-                    raw_records.extend(page)
-                    if cursor is None:
-                        break
-
+        scope_filter = Or([Eq("uri", scope_uri), PathScope("uri", scope_uri, depth=-1)])
         records_by_uri: Dict[str, List[Dict[str, Any]]] = {}
-        for record in raw_records:
-            record_uri = record.get("uri")
-            if isinstance(record_uri, str) and record_uri:
-                records_by_uri.setdefault(record_uri, []).append(record)
+        cursor: Optional[str] = None
+        while True:
+            page, cursor = await self.scroll(
+                filter=scope_filter,
+                limit=500,
+                cursor=cursor,
+                output_fields=SEARCH_TAG_UPDATE_OUTPUT_FIELDS,
+                ctx=ctx,
+            )
+            for record in page:
+                if isinstance(record.get("uri"), str) and record["uri"]:
+                    records_by_uri.setdefault(record["uri"], []).append(record)
+            if cursor is None:
+                break
 
-        matched_records: List[Dict[str, Any]] = []
+        matched: List[Dict[str, Any]] = []
         for target_uri, target_levels in targets:
             uri_records = records_by_uri.get(target_uri, [])
-            if not uri_records:
-                continue
             if target_levels is None:
                 if len(uri_records) == 1:
-                    matched_records.append(uri_records[0])
+                    matched.append(uri_records[0])
             else:
                 allowed = set(target_levels)
-                matched_records.extend(
-                    record for record in uri_records if record.get("level") in allowed
-                )
-
-        if not matched_records:
-            return []
-
-        patches, updated_records = self._build_search_tag_updates(matched_records, tags, mode=mode)
-        if not patches:
-            return []
-
-        result = await self.update_many(patches, ctx=ctx)
-        if not result.ok:
-            raise RuntimeError("Failed to update search tags")
-        return updated_records
+                matched.extend(r for r in uri_records if r.get("level") in allowed)
+        return await self._apply_search_tag_updates(
+            matched,
+            tags,
+            mode=mode,
+            ctx=ctx,
+            raise_on_failure="Failed to update search tags",
+        )
 
     async def query(
         self,
@@ -3063,39 +3020,29 @@ class VikingVectorIndexBackend:
         if not unique_uris:
             return 0
         backend = await self._get_backend_for_context(ctx)
-        deleted_count = 0
-        if recursive:
-            if len(unique_uris) == 1:
-                return await backend.delete_by_filter(
-                    self._uri_transfer_filter(ctx, unique_uris[0], recursive=True)
-                )
-            for start in range(0, len(unique_uris), 50):
-                chunk = unique_uris[start : start + 50]
-                scopes: List[FilterExpr] = []
-                for uri in chunk:
-                    scopes.append(Eq("uri", uri))
-                    scopes.append(PathScope("uri", uri, depth=-1))
-                deleted_count += await backend.delete_by_filter(
-                    And([Eq("account_id", ctx.account_id), Or(scopes)])
-                )
-            return deleted_count
-
         preserve_root_id = (
             vector_record_id(ctx.account_id, preserve_item_root, level=0)
-            if preserve_item_root and backend._mode in {"vikingdb", "volcengine"}
+            if not recursive and preserve_item_root and backend._mode in {"vikingdb", "volcengine"}
             else None
         )
+        deleted_count = 0
         for start in range(0, len(unique_uris), 50):
             chunk = unique_uris[start : start + 50]
-            uri_filter = Or(
-                [*[Eq("uri", uri) for uri in chunk], In("uri", [f"{u}/" for u in chunk])]
+            if recursive:
+                uri_filter = Or(
+                    [f for u in chunk for f in (Eq("uri", u), PathScope("uri", u, depth=-1))]
+                )
+            else:
+                uri_filter = Or(
+                    [*[Eq("uri", u) for u in chunk], In("uri", [f"{u}/" for u in chunk])]
+                )
+            options = (
+                {"preserve_item_root_id": preserve_root_id}
+                if preserve_root_id is not None and preserve_item_root in chunk
+                else {}
             )
-            options: Dict[str, Any] = {}
-            if preserve_root_id is not None and preserve_item_root in chunk:
-                options["preserve_item_root_id"] = preserve_root_id
             deleted_count += await backend.delete_by_filter(
-                And([Eq("account_id", ctx.account_id), uri_filter]),
-                **options,
+                And([Eq("account_id", ctx.account_id), uri_filter]), **options
             )
         return deleted_count
 
@@ -3625,38 +3572,21 @@ class VikingVectorIndexBackend:
                     rewrite_transfer_uri(entry, source_uri, target_uri), set()
                 ).update(levels)
 
-            # When the target directory does not exist in AGFS yet, probe the
-            # target subtree once so empty or small orphan scopes (< 100
-            # records) finish in 1 query instead of ceil(N / 33) batches.
-            # Existing merge targets keep exact entry-scoped scans so unrelated
-            # destination subtrees are never read.
-            probed_targets: List[Dict[str, Any]] | None = None
+            # Probe missing targets once so empty/small orphan scopes skip ceil(N/33) batches;
+            # existing merge targets keep exact entry-scoped scans.
+            target_records = None
             if not target_exists and len(target_entries) > 1:
-                backend = await self._get_backend_for_context(ctx)
-                probe_page = await backend.strict_query(
-                    filter=And(
-                        [
-                            Eq("account_id", ctx.account_id),
-                            Or([Eq("uri", target_uri), PathScope("uri", target_uri, depth=-1)]),
-                        ]
-                    ),
+                probe_page = await (await self._get_backend_for_context(ctx)).strict_query(
+                    filter=self._uri_transfer_filter(ctx, target_uri, recursive=True),
                     limit=100,
-                    offset=0,
                     output_fields=["id", "uri", "level"],
                     order_by="updated_at",
-                    order_desc=False,
                 )
                 if len(probe_page) < 100:
                     selected_targets = set(target_entries)
-                    probed_targets = [
-                        record
-                        for record in probe_page
-                        if isinstance(record.get("uri"), str) and record["uri"] in selected_targets
-                    ]
+                    target_records = [r for r in probe_page if r.get("uri") in selected_targets]
 
-            if probed_targets is not None:
-                target_records = probed_targets
-            else:
+            if target_records is None:
 
                 async def read_target(entries: List[str]) -> List[Dict[str, Any]]:
                     records = await self._read_transfer_inventory(
