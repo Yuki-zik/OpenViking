@@ -1226,7 +1226,6 @@ async def _format_search_result(
             line += f"\n    origin_score={origin_score}, time_score={time_score}"
         if uri in image_types:
             line += f"\n    mimeType: {image_types[uri]}"
-            line += "\n    Use the read tool to view this image."
         elif uri in contents:
             line += f"\n\n    {contents[uri]}"
         lines.append(line)

@@ -805,8 +805,7 @@ async def test_find_mcp_references_images_without_reading_them(service, monkeypa
             f"Found 2 item(s):\n\n- [resource 91%] {text_uri} tags=[]\n"
             "    Section summary\n\n    Complete Markdown body.\n"
             f"- [resource 86%] {image_uri} tags=[]\n"
-            "    Document banner\n    mimeType: image/png\n"
-            "    Use the read tool to view this image."
+            "    Document banner\n    mimeType: image/png"
         )
         text_read.assert_awaited_once_with([text_uri], ctx=DEFAULT_CTX, acl_checked=True)
 
