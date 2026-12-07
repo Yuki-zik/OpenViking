@@ -772,7 +772,10 @@ async def test_find_tool_inlines_visible_content_when_requested(service, monkeyp
     assert "Use the read tool" not in result
 
 
-async def test_find_mcp_references_images_without_reading_them(service, monkeypatch):
+@pytest.mark.parametrize("tool_name", ["find", "search"])
+async def test_find_and_search_reference_images_without_reading_them(
+    service, monkeypatch, tool_name
+):
     text_uri = "viking://resources/document/section.md"
     image_uri = "viking://resources/document/banner.PNG"
     hits = [
@@ -781,7 +784,7 @@ async def test_find_mcp_references_images_without_reading_them(service, monkeypa
     ]
     monkeypatch.setattr(
         service.search,
-        "find",
+        tool_name,
         AsyncMock(return_value=SimpleNamespace(resources=hits, memories=[], skills=[])),
     )
     text_read = AsyncMock(return_value={text_uri: "Complete Markdown body."})
@@ -797,8 +800,17 @@ async def test_find_mcp_references_images_without_reading_them(service, monkeypa
     )
 
     async with create_connected_server_and_client_session(mcp_endpoint.mcp) as client:
-        request = {"query": "document", "read_content": True}
-        result = await client.call_tool("find", arguments=request)
+        query = {"query": "document"}
+        if tool_name == "search":
+            query["mode"] = "list"
+            summary = await client.call_tool("search", arguments=query)
+            assert not summary.isError
+            assert image_uri in summary.content[0].text
+            assert "mimeType:" not in summary.content[0].text
+            text_read.assert_not_awaited()
+
+        request = {**query, "read_content": True}
+        result = await client.call_tool(tool_name, arguments=request)
         assert not result.isError
         assert len(result.content) == 1
         assert result.content[0].text == (
@@ -810,7 +822,7 @@ async def test_find_mcp_references_images_without_reading_them(service, monkeypa
         text_read.assert_awaited_once_with([text_uri], ctx=DEFAULT_CTX, acl_checked=True)
 
         png += bytes(256 * 1024)
-        larger = await client.call_tool("find", arguments=request)
+        larger = await client.call_tool(tool_name, arguments=request)
         assert larger.content == result.content
         binary_read.assert_not_awaited()
 
@@ -819,7 +831,7 @@ async def test_find_mcp_references_images_without_reading_them(service, monkeypa
         assert isinstance(image.content[1], ImageContent)
         assert image.content[1].mimeType == "image/png"
         assert base64.b64decode(image.content[1].data) == png
-        print(result.model_dump_json(exclude_none=True))
+        print(f"{tool_name} tools/call result: {result.model_dump_json(exclude_none=True)}")
 
 
 async def test_search_tool_calls_context_aware_search_with_session(service, monkeypatch):

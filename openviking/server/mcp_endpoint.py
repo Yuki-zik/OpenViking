@@ -1195,7 +1195,7 @@ async def _format_search_result(
             for item in items
             if "item_uuid" not in item and _is_mcp_image_uri(item["uri"])
         }
-        if reference_images
+        if reference_images or read_content
         else {}
     )
     contents: dict[str, str] = {}
