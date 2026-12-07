@@ -1432,9 +1432,9 @@ class ContentWriteCoordinator:
         else:
             result = await self._set_single_uri_tags(
                 uri=normalized_uri,
+                root_uri=root_uri,
                 tags=normalized_tags,
                 mode=storage_mode,
-                recursive=recursive,
                 ctx=ctx,
             )
         result["mode"] = requested_mode
@@ -2695,14 +2695,12 @@ class ContentWriteCoordinator:
         self,
         *,
         uri: str,
+        root_uri: str,
         tags: list[str],
         mode: str,
-        recursive: bool,
         ctx: RequestContext,
     ) -> Dict[str, Any]:
-        del recursive
         context_type = context_type_for_uri(uri)
-        root_uri = await self._resolve_root_uri(uri, ctx=ctx)
         target_uri = uri
         levels: list[int] | None = None
         if uri.endswith("/.abstract.md"):
@@ -2722,21 +2720,10 @@ class ContentWriteCoordinator:
             ctx=ctx,
             levels=levels,
         )
-        if not updated_uris:
-            return self._build_tags_result(
-                uri=uri,
-                updated_uris=[],
-                skipped_count=1,
-                failed_count=0,
-                root_uri=root_uri,
-                context_type=context_type,
-                tags=tags,
-                mode=mode,
-            )
         return self._build_tags_result(
             uri=uri,
             updated_uris=updated_uris,
-            skipped_count=0,
+            skipped_count=0 if updated_uris else 1,
             failed_count=0,
             root_uri=root_uri,
             context_type=context_type,
@@ -2766,20 +2753,37 @@ class ContentWriteCoordinator:
             action=AclAction.WRITE,
         )
 
-        applied_uris: list[str] = []
-        skipped_count = 0
-        for target in updated_targets:
-            updated_uris = await self._upsert_uri_tags(
-                uri=target["uri"],
+        store = self._viking_fs._get_vector_store()
+        if not store:
+            raise RuntimeError("Vector store not initialized. Call OpenViking.initialize() first.")
+
+        if not recursive:
+            target = updated_targets[0]
+            applied_uris = await self._upsert_uri_tags(
+                uri=str(target["uri"]),
                 tags=tags,
                 mode=mode,
                 ctx=ctx,
-                levels=target.get("levels"),
+                levels=target.get("levels"),  # type: ignore[arg-type]
             )
-            if updated_uris:
-                applied_uris.extend(updated_uris)
-            else:
-                skipped_count += 1
+            skipped_count = 0 if applied_uris else 1
+        else:
+            batch_targets = [
+                (str(target["uri"]), target.get("levels"))  # type: ignore[misc]
+                for target in updated_targets
+            ]
+            updated_records = await store.update_search_tags_batch(
+                batch_targets,
+                tags,
+                mode=mode,
+                scope_uri=uri.rstrip("/"),
+                ctx=ctx,
+            )
+            applied_uris = [str(record["uri"]) for record in updated_records if record.get("uri")]
+            matched_uris = set(applied_uris)
+            skipped_count = sum(
+                1 for target in updated_targets if str(target["uri"]) not in matched_uris
+            )
 
         context_type = context_type_for_uri(uri)
         return self._build_tags_result(

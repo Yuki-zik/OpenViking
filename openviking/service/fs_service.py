@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence
 
-from openviking.concurrency import bounded_map
+from openviking.concurrency import FILE_TASK_CONCURRENCY, bounded_map
 from openviking.core.context import ContextLevel
 from openviking.core.namespace import (
     canonical_session_root,
@@ -45,7 +45,7 @@ from openviking.pyagfs.exceptions import (
 )
 from openviking.resource.watch_storage import is_watch_task_control_uri
 from openviking.server.error_mapping import is_not_found_error, map_exception
-from openviking.server.identity import RequestContext, Role
+from openviking.server.identity import AccessDecision, RequestContext, Role
 from openviking.server.user_config import ResolvedPrivacyConfig
 from openviking.service.task_tracker import (
     get_task_tracker,
@@ -252,12 +252,32 @@ class FSService:
         finally:
             await run_to_completion(lambda: agfs.pathlock_release(lease))
 
+    @staticmethod
+    def _extract_entry_tags(
+        records: List[Dict[str, Any]], *, is_dir: bool
+    ) -> tuple[List[str], Optional[str]]:
+        """Merge normalized search_tags for a node and capture its L2 abstract if projected."""
+        levels = {0, 1} if is_dir else {2}
+        found_tags: List[str] = []
+        file_abstract: Optional[str] = None
+        for record in sorted(records, key=lambda item: item.get("level", 99)):
+            if record.get("level") not in levels:
+                continue
+            for tag in normalize_search_tags(record.get("search_tags"), discard_invalid=True):
+                if tag not in found_tags:
+                    found_tags.append(tag)
+            if not is_dir and file_abstract is None and "abstract" in record:
+                file_abstract = str(record.get("abstract") or "").strip()
+        return found_tags, file_abstract
+
     async def _attach_and_filter_tags(
         self,
         entries: List[Dict[str, Any]],
         ctx: RequestContext,
         tags: Optional[List[str]],
         include_tags: bool,
+        *,
+        collect_file_abstracts: Optional[Dict[str, str]] = None,
     ) -> List[Dict[str, Any]]:
         normalized_tags = normalize_search_tags(tags, discard_invalid=True)
         if not entries or (not normalized_tags and not include_tags):
@@ -273,6 +293,11 @@ class FSService:
             )
             if uris:
                 proxy = VikingDBManagerProxy(self._vikingdb, ctx)
+                output_fields = (
+                    ["uri", "level", "search_tags", "abstract"]
+                    if collect_file_abstracts is not None
+                    else ["uri", "level", "search_tags"]
+                )
                 records: List[Dict[str, Any]] = []
                 for offset in range(0, len(uris), 100):
                     chunk = uris[offset : offset + 100]
@@ -285,28 +310,27 @@ class FSService:
                                 ]
                             ),
                             limit=max(len(chunk) * 3, 1),
-                            output_fields=["uri", "level", "search_tags"],
+                            output_fields=output_fields,
                         )
                     )
                 records_by_uri: Dict[str, List[Dict[str, Any]]] = {}
                 for record in records:
                     records_by_uri.setdefault(str(record.get("uri") or ""), []).append(record)
+                l2_records = [record for record in records if record.get("level") == 2]
+                abstract_projected = collect_file_abstracts is not None and (
+                    not l2_records or all("abstract" in record for record in l2_records)
+                )
                 for entry in entries:
                     if entry.get("access") == "container":
                         continue
                     uri = str(entry.get("uri") or "")
-                    levels = {0, 1} if entry.get("isDir", False) else {2}
-                    found: List[str] = []
-                    for record in sorted(
-                        records_by_uri.get(uri, []), key=lambda item: item.get("level", 99)
-                    ):
-                        if record.get("level") in levels:
-                            for tag in normalize_search_tags(
-                                record.get("search_tags"), discard_invalid=True
-                            ):
-                                if tag not in found:
-                                    found.append(tag)
-                    tags_by_uri[uri] = found
+                    is_dir = bool(entry.get("isDir", False))
+                    found_tags, file_abstract = self._extract_entry_tags(
+                        records_by_uri.get(uri, []), is_dir=is_dir
+                    )
+                    tags_by_uri[uri] = found_tags
+                    if abstract_projected and not is_dir and collect_file_abstracts is not None:
+                        collect_file_abstracts[uri] = file_abstract or ""
         result_entries: List[Dict[str, Any]] = []
         for entry in entries:
             if entry.get("access") == "container":
@@ -328,52 +352,247 @@ class FSService:
             result_entries.append(entry)
         return result_entries
 
-    async def _collect_tagged_page(
+    @staticmethod
+    def _sort_listing_entries(
+        entries: List[Dict[str, Any]],
+        *,
+        recursive: bool,
+        sort_by: Optional[str],
+        sort_order: str,
+    ) -> List[Dict[str, Any]]:
+        descending = sort_order == "desc"
+
+        def _entry_key_name(entry: Dict[str, Any]) -> str:
+            return str(entry.get("rel_path" if recursive else "name") or entry.get("uri") or "")
+
+        if sort_by == "mtime":
+            dirs = [entry for entry in entries if entry.get("isDir", False)]
+            files = [entry for entry in entries if not entry.get("isDir", False)]
+            for group in (dirs, files):
+                group.sort(key=lambda e: _entry_key_name(e).lower())
+                group.sort(
+                    key=lambda e: str(e.get("modTime") or e.get("mtime") or ""),
+                    reverse=descending,
+                )
+            return dirs + files
+
+        if sort_by == "name":
+            dirs = [entry for entry in entries if entry.get("isDir", False)]
+            files = [entry for entry in entries if not entry.get("isDir", False)]
+            for group in (dirs, files):
+                group.sort(
+                    key=lambda e: (_entry_key_name(e).lower(), _entry_key_name(e)),
+                    reverse=descending,
+                )
+            return dirs + files
+
+        if recursive:
+            return sorted(
+                entries,
+                key=lambda e: (str(e.get("rel_path") or "").lower(), str(e.get("rel_path") or "")),
+            )
+        return sorted(
+            entries,
+            key=lambda e: (
+                not bool(e.get("isDir", False)),
+                _entry_key_name(e).lower(),
+                _entry_key_name(e),
+            ),
+        )
+
+    async def _collect_tagged_page_from_index(
         self,
-        fetch_page: Callable[[int, Optional[int]], Awaitable[List[Dict[str, Any]]]],
+        uri: str,
+        *,
         ctx: RequestContext,
-        tags: List[str],
+        normalized_tags: List[str],
         include_tags: bool,
+        recursive: bool,
+        directories_only: bool,
+        show_all_hidden: bool,
+        level_limit: Optional[int],
         offset: int,
         node_limit: int,
+        sort_by: Optional[str],
+        sort_order: str,
+        collect_file_abstracts: Optional[Dict[str, str]] = None,
     ) -> ListingPage:
-        """Collect a visible page after tag filtering.
+        """Resolve tag-filtered ls/tree pages by querying the vector index first."""
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
+        if sort_by not in {None, "name", "mtime"}:
+            raise ValueError("sort_by must be 'name' or 'mtime'")
+        if sort_order not in {"asc", "desc"}:
+            raise ValueError("sort_order must be 'asc' or 'desc'")
 
-        Args:
-            fetch_page: Loads one pre-tag page by offset and limit.
-            ctx: Request identity used for tag lookup.
-            tags: Required retrieval tags.
-            include_tags: Whether to retain tags in returned entries.
-            offset: Number of matched entries to skip.
-            node_limit: Maximum matched entries to return.
+        viking_fs = self._ensure_initialized()
+        auth_ctx = viking_fs.authorize_read(ctx, [uri])
+        await viking_fs._ensure_traversable(uri, auth_ctx)
+        root_path = viking_fs._uri_to_path(uri, ctx=auth_ctx)
+        try:
+            root_stat = await viking_fs._async_agfs.stat(root_path)
+        except Exception as exc:
+            if is_not_found_error(exc):
+                raise NotFoundError(uri, "directory") from exc
+            raise
+        root_is_dir = bool(root_stat.get("isDir", False)) if isinstance(root_stat, dict) else False
+        if (
+            not root_is_dir
+            and auth_ctx.data_access is not None
+            and viking_fs._access_decision(uri, auth_ctx) is AccessDecision.CONTAINER
+        ):
+            raise PermissionDeniedError(
+                "GLOBAL_ACCESS_DENIED: only directories are traversable", resource=uri
+            )
+        if not root_is_dir and (offset > 0 or directories_only):
+            return ListingPage(entries=[], has_more=False)
+        if not self._vikingdb:
+            return ListingPage(entries=[], has_more=False)
 
-        Returns:
-            The requested page and whether more matched entries are available.
-        """
-        if node_limit <= 0:
-            entries = await fetch_page(0, None)
-            entries = await self._attach_and_filter_tags(entries, ctx, tags, include_tags)
-            return ListingPage(entries=entries[offset:], has_more=False)
-
-        batch_size = max(node_limit, 256)
-        probe_limit = node_limit + 1
-        source_offset = 0
-        remaining_offset = offset
-        result: List[Dict[str, Any]] = []
-        while len(result) < probe_limit:
-            entries = await fetch_page(source_offset, batch_size)
-            filtered = await self._attach_and_filter_tags(entries, ctx, tags, include_tags)
-            if remaining_offset >= len(filtered):
-                remaining_offset -= len(filtered)
-            else:
-                result.extend(
-                    filtered[remaining_offset : remaining_offset + probe_limit - len(result)]
-                )
-                remaining_offset = 0
-            if len(entries) < batch_size:
+        normalized_root = uri if uri == "viking://" else uri.rstrip("/")
+        root_prefix = "viking://" if normalized_root == "viking://" else f"{normalized_root}/"
+        scope = (
+            Eq("uri", normalized_root)
+            if not root_is_dir
+            else PathScope("uri", normalized_root, depth=-1 if recursive else 1)
+        )
+        level_filter = In("level", [0, 1]) if directories_only else In("level", [0, 1, 2])
+        output_fields = (
+            ["uri", "level", "search_tags", "abstract"]
+            if collect_file_abstracts is not None
+            else ["uri", "level", "search_tags"]
+        )
+        proxy = VikingDBManagerProxy(self._vikingdb, auth_ctx)
+        raw_records: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        while True:
+            page, cursor = await proxy.scroll(
+                filter=And([scope, In("search_tags", normalized_tags), level_filter]),
+                limit=500,
+                cursor=cursor,
+                output_fields=output_fields,
+            )
+            raw_records.extend(page)
+            if cursor is None:
                 break
-            source_offset += len(entries)
-        return ListingPage(entries=result[:node_limit], has_more=len(result) > node_limit)
+
+        records_by_uri: Dict[str, List[Dict[str, Any]]] = {}
+        for record in raw_records:
+            record_uri = record.get("uri")
+            if isinstance(record_uri, str) and record_uri:
+                records_by_uri.setdefault(record_uri.rstrip("/") or "viking://", []).append(record)
+
+        required_tags = set(normalized_tags)
+        candidate_items: List[tuple[str, str]] = []
+        for candidate_uri, uri_records in records_by_uri.items():
+            if root_is_dir:
+                if candidate_uri == normalized_root or not candidate_uri.startswith(root_prefix):
+                    continue
+                rel_path = candidate_uri[len(root_prefix) :]
+                if not rel_path:
+                    continue
+                segments = rel_path.split("/")
+                if not recursive and len(segments) != 1:
+                    continue
+                if recursive and level_limit is not None and len(segments) > level_limit:
+                    continue
+                if any(is_storage_internal_name(part) for part in segments):
+                    continue
+                name = segments[-1]
+            else:
+                if candidate_uri != normalized_root:
+                    continue
+                if any(is_storage_internal_name(part) for part in uri_parts(candidate_uri)):
+                    continue
+                name = uri_leaf_name(candidate_uri)
+                rel_path = name
+
+            if not viking_fs._is_accessible(candidate_uri, auth_ctx):
+                continue
+
+            dir_tags, _ = self._extract_entry_tags(uri_records, is_dir=True)
+            file_tags, _ = self._extract_entry_tags(uri_records, is_dir=False)
+            dir_match = required_tags.issubset(dir_tags)
+            file_match = (not directories_only) and required_tags.issubset(file_tags)
+            if not dir_match and not file_match:
+                continue
+            if not dir_match and not show_all_hidden and name.startswith("."):
+                continue
+            candidate_items.append((candidate_uri, rel_path))
+
+        if not candidate_items:
+            return ListingPage(entries=[], has_more=False)
+
+        permissions = await viking_fs._permissions_many(
+            [item[0] for item in candidate_items], auth_ctx
+        )
+        permitted_candidates = [
+            item for item in candidate_items if permissions.get(item[0]) is not None
+        ]
+        if not permitted_candidates:
+            return ListingPage(entries=[], has_more=False)
+
+        l2_records = [record for record in raw_records if record.get("level") == 2]
+        abstract_projected = collect_file_abstracts is not None and (
+            not l2_records or all("abstract" in record for record in l2_records)
+        )
+
+        async def _hydrate_candidate(
+            item: tuple[str, str],
+        ) -> Optional[Dict[str, Any]]:
+            candidate_uri, rel_path = item
+            if not root_is_dir and candidate_uri == normalized_root:
+                stat_data = dict(root_stat) if isinstance(root_stat, dict) else {}
+            else:
+                candidate_path = viking_fs._uri_to_path(candidate_uri, ctx=auth_ctx)
+                try:
+                    stat_data = await viking_fs._async_agfs.stat(candidate_path)
+                except Exception as exc:
+                    if is_not_found_error(exc):
+                        return None
+                    raise
+                stat_data = dict(stat_data) if isinstance(stat_data, dict) else {}
+
+            is_dir = bool(stat_data.get("isDir", False))
+            if directories_only and not is_dir:
+                return None
+            name = str(stat_data.get("name") or uri_leaf_name(candidate_uri))
+            if not is_dir and name.startswith(".") and not show_all_hidden:
+                return None
+
+            uri_records = records_by_uri.get(candidate_uri, [])
+            entry_tags, file_abstract = self._extract_entry_tags(uri_records, is_dir=is_dir)
+            if not required_tags.issubset(entry_tags):
+                return None
+
+            entry = viking_fs._normalize_ls_entry(stat_data)
+            entry["name"] = name
+            entry["uri"] = candidate_uri
+            permission = permissions[candidate_uri]
+            entry["access"] = permission.value if permission is not None else "read"
+            if recursive:
+                entry["rel_path"] = rel_path
+            if include_tags:
+                entry["tags"] = entry_tags
+            if abstract_projected and not is_dir and collect_file_abstracts is not None:
+                collect_file_abstracts[candidate_uri] = file_abstract or ""
+            return entry
+
+        hydrated = await bounded_map(
+            permitted_candidates,
+            _hydrate_candidate,
+            concurrency=FILE_TASK_CONCURRENCY,
+        )
+        entries = self._sort_listing_entries(
+            [entry for entry in hydrated if entry is not None],
+            recursive=recursive,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
+        if node_limit <= 0:
+            return ListingPage(entries=entries[offset:], has_more=False)
+        selected = entries[offset : offset + node_limit]
+        return ListingPage(entries=selected, has_more=len(entries) > offset + node_limit)
 
     async def _list_directory_or_file(
         self,
@@ -385,9 +604,6 @@ class FSService:
         node_limit: Optional[int],
         recursive: bool = False,
         directories_only: bool = False,
-        file_formatter: Optional[
-            Callable[[List[Dict[str, Any]]], Awaitable[List[Dict[str, Any]]]]
-        ] = None,
     ) -> List[Dict[str, Any]]:
         """Accept file targets at the public boundary, preserving core directory reads."""
         retry_directory = False
@@ -426,7 +642,7 @@ class FSService:
         entry.setdefault("name", uri_leaf_name(uri))
         if recursive:
             entry["rel_path"] = entry["name"]
-        return await file_formatter([entry]) if file_formatter is not None else [entry]
+        return [entry]
 
     async def ls(
         self,
@@ -535,25 +751,45 @@ class FSService:
                 recursive=recursive,
             )
 
-        if tags:
-            page = await self._collect_tagged_page(
-                fetch_page,
-                ctx,
-                tags,
-                False if use_simple_paths else include_tags or bool(tags) or "tags" in extra_fields,
-                offset,
-                node_limit,
+        want_abstract = not use_simple_paths and (
+            output == "agent" if include_abstract is None else bool(include_abstract)
+        )
+        prefetched_abstracts: Optional[Dict[str, str]] = {} if want_abstract else None
+        normalized_tags = normalize_search_tags(tags, discard_invalid=True) if tags else []
+        want_tags = (
+            False if use_simple_paths else (include_tags or bool(tags) or "tags" in extra_fields)
+        )
+
+        if normalized_tags:
+            page = await self._collect_tagged_page_from_index(
+                uri,
+                ctx=ctx,
+                normalized_tags=normalized_tags,
+                include_tags=want_tags,
+                recursive=recursive,
+                directories_only=False,
+                show_all_hidden=show_all_hidden,
+                level_limit=level_limit,
+                offset=offset,
+                node_limit=node_limit,
+                sort_by=sort_by,
+                sort_order=sort_order,
+                collect_file_abstracts=prefetched_abstracts,
             )
         else:
             fetch_limit = node_limit + 1 if node_limit > 0 else node_limit
             entries = await fetch_page(offset, fetch_limit)
-            entries = await self._attach_and_filter_tags(
-                entries, ctx, None, include_tags or "tags" in extra_fields
-            )
-            page = ListingPage(
-                entries=entries[:node_limit] if node_limit > 0 else entries,
-                has_more=node_limit > 0 and len(entries) > node_limit,
-            )
+            has_more = node_limit > 0 and len(entries) > node_limit
+            selected = entries[:node_limit] if node_limit > 0 else entries
+            if want_tags:
+                selected = await self._attach_and_filter_tags(
+                    selected,
+                    ctx,
+                    None,
+                    True,
+                    collect_file_abstracts=prefetched_abstracts,
+                )
+            page = ListingPage(entries=selected, has_more=has_more)
         if use_simple_paths:
             return ListingPage(
                 entries=[entry.get("uri", "") for entry in page.entries],
@@ -576,6 +812,7 @@ class FSService:
                     include_abstract=include_abstract,
                     include_overview=include_overview is True,
                     overview_limit=overview_limit,
+                    prefetched_file_abstracts=prefetched_abstracts,
                 ),
                 has_more=page.has_more,
             )
@@ -846,7 +1083,8 @@ class FSService:
         context_type = context_type_for_uri(uri)
         refresh_parent_uri = self._semantic_refresh_parent_uri(uri, context_type)
         parent_uri = VikingURI(uri).parent
-        if parent_uri is not None and await viking_fs.exists(parent_uri.uri, ctx=ctx):
+        parent_exists = parent_uri is not None and await viking_fs.exists(parent_uri.uri, ctx=ctx)
+        if parent_exists:
             async with self._hold_watch_scope(
                 [self._tree_lock_request(uri, ctx)], [uri], ctx
             ) as watch_lease:
@@ -861,7 +1099,10 @@ class FSService:
             await self._sync_watch_after_rm(
                 uri, account_id=ctx.account_id, context_type=context_type
             )
-        if refresh_parent_uri and await viking_fs.exists(refresh_parent_uri, ctx=ctx):
+        if refresh_parent_uri and (
+            (parent_uri is not None and refresh_parent_uri == parent_uri.uri and parent_exists)
+            or await viking_fs.exists(refresh_parent_uri, ctx=ctx)
+        ):
             action, error = await enqueue_directory_refresh(refresh_parent_uri, 1, ctx=ctx)
             if isinstance(result, dict):
                 result["semantic_root_uri"] = refresh_parent_uri
@@ -1358,27 +1599,19 @@ class FSService:
             include_abstract = False
             include_overview = False
 
-        listing_format = {
-            "output": "original" if tags else output,
+        raw_listing_format = {
+            "output": "original",
             "abs_limit": abs_limit,
-            "extra_fields": None if tags else extra_fields,
-            "include_abstract": None if tags else include_abstract,
-            "include_overview": False if tags else include_overview is True,
+            "extra_fields": None,
+            "include_abstract": None,
+            "include_overview": False,
             "overview_limit": overview_limit,
         }
-
-        async def format_file_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-            return await viking_fs._finalize_listing_entries(
-                entries,
-                recursive=True,
-                ctx=ctx,
-                **listing_format,
-            )
 
         async def fetch_directory_page(
             page_offset: int, page_limit: Optional[int]
         ) -> List[Dict[str, Any]]:
-            """Fetch and return one pre-tag tree page."""
+            """Fetch and return one pre-enrichment tree page."""
             return await viking_fs.tree(
                 uri,
                 ctx=ctx,
@@ -1387,7 +1620,7 @@ class FSService:
                 node_limit=page_limit,
                 level_limit=level_limit,
                 offset=page_offset,
-                **listing_format,
+                **raw_listing_format,
             )
 
         async def fetch_page(page_offset: int, page_limit: Optional[int]) -> List[Dict[str, Any]]:
@@ -1399,49 +1632,66 @@ class FSService:
                 node_limit=page_limit,
                 recursive=True,
                 directories_only=directories_only,
-                file_formatter=format_file_entries,
             )
 
-        if tags:
-            page = await self._collect_tagged_page(
-                fetch_page,
-                ctx,
-                tags,
-                include_tags or bool(tags) or "tags" in (extra_fields or []),
-                offset,
-                node_limit,
+        want_abstract = output == "agent" if include_abstract is None else bool(include_abstract)
+        prefetched_abstracts: Optional[Dict[str, str]] = {} if want_abstract else None
+        normalized_tags = normalize_search_tags(tags, discard_invalid=True) if tags else []
+        want_tags = include_tags or bool(tags) or "tags" in (extra_fields or [])
+
+        if normalized_tags:
+            page = await self._collect_tagged_page_from_index(
+                uri,
+                ctx=ctx,
+                normalized_tags=normalized_tags,
+                include_tags=want_tags,
+                recursive=True,
+                directories_only=directories_only,
+                show_all_hidden=show_all_hidden,
+                level_limit=level_limit,
+                offset=offset,
+                node_limit=node_limit,
+                sort_by=None,
+                sort_order="asc",
+                collect_file_abstracts=prefetched_abstracts,
             )
-            if (
-                output != "original"
-                or extra_fields
-                or include_abstract is True
-                or include_overview is True
-            ):
-                return ListingPage(
-                    entries=await viking_fs._finalize_listing_entries(
-                        page.entries,
-                        output,
-                        abs_limit,
-                        extra_fields,
-                        True,
-                        ctx=ctx,
-                        include_abstract=include_abstract,
-                        include_overview=include_overview is True,
-                        overview_limit=overview_limit,
-                    ),
-                    has_more=page.has_more,
+        else:
+            fetch_limit = node_limit + 1 if node_limit > 0 else node_limit
+            entries = await fetch_page(offset, fetch_limit)
+            has_more = node_limit > 0 and len(entries) > node_limit
+            selected = entries[:node_limit] if node_limit > 0 else entries
+            if want_tags:
+                selected = await self._attach_and_filter_tags(
+                    selected,
+                    ctx,
+                    None,
+                    True,
+                    collect_file_abstracts=prefetched_abstracts,
                 )
-            return page
+            page = ListingPage(entries=selected, has_more=has_more)
 
-        fetch_limit = node_limit + 1 if node_limit > 0 else node_limit
-        entries = await fetch_page(offset, fetch_limit)
-        entries = await self._attach_and_filter_tags(
-            entries, ctx, None, include_tags or "tags" in (extra_fields or [])
-        )
-        return ListingPage(
-            entries=entries[:node_limit] if node_limit > 0 else entries,
-            has_more=node_limit > 0 and len(entries) > node_limit,
-        )
+        if (
+            output != "original"
+            or extra_fields
+            or include_abstract is True
+            or include_overview is True
+        ):
+            return ListingPage(
+                entries=await viking_fs._finalize_listing_entries(
+                    page.entries,
+                    output,
+                    abs_limit,
+                    extra_fields,
+                    True,
+                    ctx=ctx,
+                    include_abstract=include_abstract,
+                    include_overview=include_overview is True,
+                    overview_limit=overview_limit,
+                    prefetched_file_abstracts=prefetched_abstracts,
+                ),
+                has_more=page.has_more,
+            )
+        return page
 
     async def stat(
         self,
