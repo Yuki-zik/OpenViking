@@ -1472,7 +1472,13 @@ class SemanticTreeExecutor:
             ),
         }
         source_root = self._semantic_resource_root or self._root_uri
-        if dir_uri == source_root and self._source and "kind" in self._source:
+        inherit_source = (
+            self._source is not None
+            and self._source.get("scope") == "document"
+            and source_root is not None
+            and dir_uri.startswith(source_root + "/")
+        )
+        if self._source and "kind" in self._source and (dir_uri == source_root or inherit_source):
             metadata["source"] = self._source
         if preset_abstract:
             metadata["maintenance"] = "manual"
@@ -1495,6 +1501,7 @@ class SemanticTreeExecutor:
                 lock=self._lock,
                 log_prefix="[SemanticTree]",
                 existing_raw=existing_raw,
+                inherit_source=inherit_source,
             )
         )
         if not wrote.wrote:

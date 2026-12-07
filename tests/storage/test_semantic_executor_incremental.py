@@ -19,6 +19,7 @@ from openviking.storage.queuefs.semantic_executor import SemanticTreeExecutor
 from openviking.storage.queuefs.semantic_ops.directory_generation import DirectoryGeneration
 from openviking.utils.content_hash import content_md5
 from openviking.utils.ingest_options import IngestOptions
+from openviking.utils.resource_processor import ResourceProcessor
 from openviking_cli.session.user_id import UserIdentifier
 
 
@@ -931,6 +932,55 @@ async def test_semantic_generate_hashes_read_content_when_manifest_md5_is_missin
 
     assert processor.file_contents[("vector", changed_uri)] == content
     assert processor.file_md5s[changed_uri] == content_md5(content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_format,inherit,independent",
+    [("docx", True, False), ("directory", False, False), ("docx", True, True)],
+)
+async def test_document_source_is_written_to_its_chapters(
+    monkeypatch, source_format, inherit, independent
+):
+    root = "viking://resources/doc"
+    chapter = f"{root}/chapter"
+    file_uri = f"{chapter}/a.md"
+    link = "https://example.com/docx/doc"
+    nested_source = {"kind": "local", "uri": "/tmp/other.md"}
+    files = {file_uri: "Chapter content"}
+    if independent:
+        files[f"{chapter}/.abstract.md"] = render_abstract_overview(
+            ContextLevel.ABSTRACT, chapter, "Prior summary", {"source": nested_source}
+        )
+    fs = _FakeVikingFS(
+        tree={
+            root: [{"name": "chapter", "isDir": True}],
+            chapter: [{"name": "a.md", "isDir": False}],
+        },
+        file_contents=files,
+    )
+    monkeypatch.setattr("openviking.storage.queuefs.semantic_executor.get_viking_fs", lambda: fs)
+    source = ResourceProcessor._semantic_source_metadata(
+        path=link, prepared_resource=None, source_format=source_format
+    )
+    executor = SemanticTreeExecutor(
+        processor=_FakeProcessor(fs),
+        context_type="resource",
+        max_concurrent_llm=2,
+        ctx=RequestContext(user=UserIdentifier("acc1", "user1"), role=Role.USER),
+        source=source,
+        generation_trigger="resource_ingest",
+    )
+
+    await executor.run(root)
+
+    root_meta = parse_abstract_overview(await fs.read_file(f"{root}/.abstract.md")).metadata
+    child_meta = parse_abstract_overview(await fs.read_file(f"{chapter}/.abstract.md")).metadata
+    assert root_meta["source"] == {"kind": "http", "uri": link}
+    expected_source = nested_source if independent else root_meta["source"] if inherit else None
+    assert child_meta.get("source") == expected_source
+    assert child_meta["directory"] == f"{chapter}/"
+    assert await fs.read_file(file_uri) == "Chapter content"
 
 
 @pytest.mark.asyncio

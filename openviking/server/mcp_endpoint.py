@@ -20,6 +20,7 @@ import base64
 import contextvars
 import dataclasses
 import json
+import mimetypes
 import os
 import shlex
 from contextlib import asynccontextmanager
@@ -69,6 +70,7 @@ from openviking.retrieve.context_assembler import (
     AssembleParams,
     assemble_context,
 )
+from openviking.retrieve.resource_source import resource_source_links
 from openviking.retrieve.skill_results import skill_root_uri
 from openviking.server.auth import (
     _build_request_context,
@@ -758,7 +760,11 @@ async def find(
     args: Optional[dict[str, Any]] = None,
     filter: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Fast semantic retrieval without session context. Returns ranked memories, resources, and skills with URI, abstract, tags, and score. On commercial VikingDB, pass search_as_item=true to return declared Item roots without summary/content reads; aggregation supports max (default) and sum. Item mode rejects read_content and event-time decay. Outside Item mode, context_type="skill" returns one hit per skill package, pointing at its SKILL.md. Without target_uri, skill-only queries search both the user's own and the account-shared skills. read_content only expands stored content; use read explicitly to execute a Live Context node."""
+    """Fast semantic retrieval without session context. Returns ranked memories, resources, and skills with URI, abstract, tags, and score. On commercial VikingDB, pass search_as_item=true to return declared Item roots without summary/content reads; aggregation supports max (default) and sum. Item mode rejects read_content and event-time decay. Outside Item mode, context_type="skill" returns one hit per skill package, pointing at its SKILL.md. Without target_uri, skill-only queries search both the user's own and the account-shared skills.
+
+    read_content expands stored text. A complete content_status means the full visible text of
+    the matching file is included. Use read to view media or execute a Live Context node.
+    """
     try:
         validate_event_time_decay_request(events_time_decay_protection)
         args = validate_search_args(
@@ -816,7 +822,9 @@ async def find(
             events_time_decay_protection=events_time_decay_protection,
             **({"search_as_item": True, "args": args, "item_tags": tags} if search_as_item else {}),
         )
-    return await _format_search_result(result, service=service, ctx=ctx, read_content=read_content)
+    return await _format_search_result(
+        result, service=service, ctx=ctx, read_content=read_content, include_details=True
+    )
 
 
 # This tool exposes two of the router's context-only fields as a pair each, so a caller
@@ -1142,7 +1150,9 @@ async def _describe_skills_by_package(items: List[Dict[str, Any]], *, service, c
     await asyncio.gather(*(_describe(root) for root in pending))
 
 
-async def _format_search_result(result, *, service, ctx, read_content: bool = False) -> str:
+async def _format_search_result(
+    result, *, service, ctx, read_content: bool = False, include_details: bool = False
+) -> str:
     items: List[Dict[str, Any]] = []
     seen: dict[str, int] = {}
     for ctx_type, contexts in [
@@ -1184,12 +1194,28 @@ async def _format_search_result(result, *, service, ctx, read_content: bool = Fa
 
     await _describe_skills_by_package(items, service=service, ctx=ctx)
 
+    media_types = {item["uri"]: _mcp_search_media_type(item["uri"]) for item in items}
     contents: dict[str, str] = {}
     if read_content:
         contents = await service.fs.read_visible_many(
-            [item["uri"] for item in items], ctx=ctx, acl_checked=True
+            [uri for uri, mime_type in media_types.items() if not mime_type],
+            ctx=ctx,
+            acl_checked=True,
         )
 
+    sources = (
+        await resource_source_links(
+            [
+                item["uri"]
+                for item in items
+                if item["type"] == "resource" and "item_uuid" not in item
+            ],
+            fs=service.fs,
+            ctx=ctx,
+        )
+        if include_details
+        else {}
+    )
     lines = []
     for item in items:
         abstract = (item["abstract"] or "(no abstract)").strip()
@@ -1208,8 +1234,27 @@ async def _format_search_result(result, *, service, ctx, read_content: bool = Fa
         time_score = item["time_score"]
         if origin_score is not None or time_score is not None:
             line += f"\n    origin_score={origin_score}, time_score={time_score}"
-        if uri in contents:
+        if uri in sources:
+            line += f"\n    source.uri: {sources[uri]}"
+        media = media_types[uri]
+        status = "not_requested"
+        if read_content:
+            if media:
+                status = "skipped_media"
+            elif uri in contents:
+                status = "complete"
+            else:
+                status = "read_failed"
+        if media and (include_details or read_content):
+            line += f"\n    mimeType: {media}"
+        if include_details:
+            line += f"\n    content_status: {status}"
+        if uri in contents and include_details:
+            line += f"\n    content:\n{contents[uri]}"
+        elif uri in contents:
             line += f"\n\n    {contents[uri]}"
+        elif status == "skipped_media":
+            line += "\n    Use the read tool to view supported media at this URI."
         lines.append(line)
 
     return (
@@ -1244,6 +1289,15 @@ def _is_mcp_audio_uri(uri: str) -> bool:
 
 def _is_mcp_video_uri(uri: str) -> bool:
     return _mcp_uri_suffix(uri) in _MCP_VIDEO_EXTENSIONS
+
+
+def _mcp_search_media_type(uri: str) -> str:
+    mime_type, _ = mimetypes.guess_type("file" + _mcp_uri_suffix(uri))
+    if mime_type and mime_type.startswith("image/"):
+        return mime_type
+    if _is_mcp_image_uri(uri) or _is_mcp_audio_uri(uri) or _is_mcp_video_uri(uri):
+        return mime_type or "application/octet-stream"
+    return ""
 
 
 def _sniff_mcp_image_mime_type(data: bytes) -> Optional[str]:

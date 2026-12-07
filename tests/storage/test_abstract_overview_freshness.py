@@ -12,6 +12,7 @@ from openviking.storage.abstract_overview import (
     plan_abstract_overview_refresh,
     read_abstract_overview_pending_snapshot,
     render_abstract_overview,
+    update_document_source,
     write_abstract_overview,
 )
 from openviking.storage.queuefs.semantic_ops.freshness_policy import FreshnessAction
@@ -59,6 +60,58 @@ def _files(dir_uri, *, total=161, pending=3):
             ContextLevel.ABSTRACT, dir_uri, "abstract", metadata
         ),
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_previous_source", [True, False])
+async def test_reimport_updates_chapter_source_without_touching_nested_import(has_previous_source):
+    root = "viking://resources/doc"
+    previous = (
+        {"kind": "http", "uri": "https://example.com/docx/old"} if has_previous_source else None
+    )
+    current = {"kind": "http", "uri": "https://example.com/docx/new"}
+    independent = {"kind": "local", "uri": "/tmp/nested.md"}
+    copies = {
+        "": previous,
+        "/chapter": current,  # The previous attempt had updated this chapter.
+        "/chapter/tools": previous,
+        "/nested": independent,
+        "/nested/section": None,
+    }
+    files = {
+        f"{root}{directory}/.abstract.md": render_abstract_overview(
+            ContextLevel.ABSTRACT,
+            f"{root}{directory}",
+            "Existing body",
+            {
+                "freshness": freshness_metadata(2, 2, 1),
+                **({"source": source} if source else {}),
+            },
+        )
+        for directory, source in copies.items()
+    }
+    fs = _FakeFS(files)
+    kwargs = {
+        "viking_fs": fs,
+        "root_uri": root,
+        "directories": ["chapter", "chapter/tools", "nested", "nested/section"],
+        "source": current,
+        "ctx": None,
+        "lease_ref": {"id": "ingest"},
+    }
+
+    await update_document_source(**kwargs)
+    await update_document_source(**kwargs)
+
+    assert fs.write_count == 2
+    for path in ("", "/chapter", "/chapter/tools"):
+        document = parse_abstract_overview(fs.files[f"{root}{path}/.abstract.md"])
+        assert document.metadata["source"] == current
+        assert document.metadata["freshness"]["pending_child_changes"] == 1
+        assert document.body.strip() == "Existing body"
+    for path in ("/nested", "/nested/section"):
+        uri = f"{root}{path}/.abstract.md"
+        assert fs.files[uri] == files[uri]
 
 
 @pytest.mark.asyncio
