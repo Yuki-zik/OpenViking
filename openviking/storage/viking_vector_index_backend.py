@@ -795,13 +795,9 @@ class _SingleAccountBackend:
         await self._async_adapter.call("end_bulk_ingest")
 
     @_backend_operation
-    async def update(self, data: Dict[str, Any]) -> UpdateResult:
-        """Strict update path. The target record must already exist."""
-        return await self.update_many([data])
-
-    @_backend_operation
-    async def update_many(self, data_list: List[Dict[str, Any]]) -> UpdateResult:
-        """Strict bulk partial update path. Every target record must already exist."""
+    async def update(self, data: Dict[str, Any] | Sequence[Dict[str, Any]]) -> UpdateResult:
+        """Strict partial update path for one or many existing records."""
+        data_list = [data] if isinstance(data, Mapping) else list(data)
         if not data_list:
             return UpdateResult(ok=True, ids=[], updated_count=0)
         try:
@@ -811,8 +807,8 @@ class _SingleAccountBackend:
             )
             payloads: List[Dict[str, Any]] = []
             seen_ids: set[str] = set()
-            for data in data_list:
-                payload = dict(data)
+            for item in data_list:
+                payload = dict(item)
                 if self._bound_account_id and not payload.get("account_id"):
                     payload["account_id"] = self._bound_account_id
 
@@ -1646,14 +1642,11 @@ class VikingVectorIndexBackend:
             return records
         return await self.acl_manager.materialize_context_records(records, ctx, update=update)
 
-    async def update(self, data: Dict[str, Any], *, ctx: RequestContext) -> UpdateResult:
-        """Strict update path. The target record must already exist."""
-        return await self.update_many([data], ctx=ctx)
-
-    async def update_many(
-        self, data_list: List[Dict[str, Any]], *, ctx: RequestContext
+    async def update(
+        self, data: Dict[str, Any] | Sequence[Dict[str, Any]], *, ctx: RequestContext
     ) -> UpdateResult:
-        """Strict bulk partial update path for existing records."""
+        """Strict partial update path for one or many existing records."""
+        data_list = [data] if isinstance(data, Mapping) else list(data)
         if not data_list:
             return UpdateResult(ok=True, ids=[], updated_count=0)
         cleaned = [
@@ -1661,7 +1654,7 @@ class VikingVectorIndexBackend:
             for record in data_list
         ]
         backend = await self._get_backend_for_context(ctx)
-        return await backend.update_many(cleaned)
+        return await backend.update(cleaned)
 
     @asynccontextmanager
     async def bulk_ingest(self, *, ctx: RequestContext) -> AsyncIterator[None]:
@@ -1722,17 +1715,69 @@ class VikingVectorIndexBackend:
         backend = await self._get_backend_for_context(ctx)
         return await backend.fetch_by_uri(uri)
 
-    async def _apply_search_tag_updates(
+    async def update_search_tags(
         self,
-        records: Sequence[Dict[str, Any]],
+        uri: Optional[str],
         tags: List[str],
         *,
         mode: str,
+        levels: Optional[List[int]] = None,
+        targets: Optional[Sequence[tuple[str, Optional[Sequence[int]]]]] = None,
         ctx: RequestContext,
-        raise_on_failure: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Compute partial tag patches without fetching full vectors and persist via update_many."""
+        """Update search tags for one URI, a directory subtree, or an explicit target batch."""
+        if mode not in {"replace", "append"}:
+            raise ValueError(f"unsupported tag mode: {mode}")
+
         from openviking.utils.tags import merge_search_tags
+
+        if targets is None:
+            if not uri:
+                return []
+            if levels is None:
+                record = await self.fetch_by_uri(uri, ctx=ctx)
+                records = [record] if record and record.get("id") else []
+            else:
+                records = await self.filter(
+                    filter=And([Eq("uri", uri), In("level", levels)]),
+                    limit=max(len(levels), 2),
+                    output_fields=SEARCH_TAG_UPDATE_OUTPUT_FIELDS,
+                    ctx=ctx,
+                )
+        else:
+            if not targets:
+                return []
+            if uri is not None:
+                query_filter: FilterExpr = Or([Eq("uri", uri), PathScope("uri", uri, depth=-1)])
+            else:
+                unique_uris = list(dict.fromkeys(t_uri for t_uri, _ in targets))
+                query_filter = (
+                    Eq("uri", unique_uris[0]) if len(unique_uris) == 1 else In("uri", unique_uris)
+                )
+            records_by_uri: Dict[str, List[Dict[str, Any]]] = {}
+            cursor: Optional[str] = None
+            while True:
+                page, cursor = await self.scroll(
+                    filter=query_filter,
+                    limit=500,
+                    cursor=cursor,
+                    output_fields=SEARCH_TAG_UPDATE_OUTPUT_FIELDS,
+                    ctx=ctx,
+                )
+                for record in page:
+                    if isinstance(record.get("uri"), str) and record["uri"]:
+                        records_by_uri.setdefault(record["uri"], []).append(record)
+                if cursor is None:
+                    break
+            records = []
+            for target_uri, target_levels in targets:
+                uri_records = records_by_uri.get(target_uri, [])
+                if target_levels is None:
+                    if len(uri_records) == 1:
+                        records.append(uri_records[0])
+                else:
+                    allowed = set(target_levels)
+                    records.extend(r for r in uri_records if r.get("level") in allowed)
 
         patches: List[Dict[str, Any]] = []
         updated_records: List[Dict[str, Any]] = []
@@ -1763,96 +1808,15 @@ class VikingVectorIndexBackend:
                 continue
             patches.append({"id": record_id_str, "search_tags": next_tags})
             updated_records.append({**record, "search_tags": next_tags})
+
         if not patches:
             return []
-        result = await self.update_many(patches, ctx=ctx)
+        result = await self.update(patches, ctx=ctx)
         if not result.ok:
-            if raise_on_failure:
-                raise RuntimeError(raise_on_failure)
+            if targets is not None or levels is not None:
+                raise RuntimeError("Failed to update search tags")
             return []
         return updated_records
-
-    async def update_search_tags(
-        self,
-        uri: str,
-        tags: List[str],
-        *,
-        mode: str,
-        levels: Optional[List[int]] = None,
-        ctx: RequestContext,
-    ) -> List[Dict[str, Any]]:
-        """Update search tags for the exact indexed record or directory summary records."""
-        if mode not in {"replace", "append"}:
-            raise ValueError(f"unsupported tag mode: {mode}")
-
-        if levels is None:
-            record = await self.fetch_by_uri(uri, ctx=ctx)
-            records = [record] if record and record.get("id") else []
-        else:
-            records = await self.filter(
-                filter=And([Eq("uri", uri), In("level", levels)]),
-                limit=max(len(levels), 2),
-                output_fields=SEARCH_TAG_UPDATE_OUTPUT_FIELDS,
-                ctx=ctx,
-            )
-        return await self._apply_search_tag_updates(
-            records,
-            tags,
-            mode=mode,
-            ctx=ctx,
-            raise_on_failure="Failed to update directory search tags"
-            if levels is not None
-            else None,
-        )
-
-    async def update_search_tags_batch(
-        self,
-        targets: Sequence[tuple[str, Optional[Sequence[int]]]],
-        tags: List[str],
-        *,
-        mode: str,
-        scope_uri: str,
-        ctx: RequestContext,
-    ) -> List[Dict[str, Any]]:
-        """Update search tags across a directory subtree using scroll + update_many."""
-        if mode not in {"replace", "append"}:
-            raise ValueError(f"unsupported tag mode: {mode}")
-        if not targets:
-            return []
-
-        scope_filter = Or([Eq("uri", scope_uri), PathScope("uri", scope_uri, depth=-1)])
-        records_by_uri: Dict[str, List[Dict[str, Any]]] = {}
-        cursor: Optional[str] = None
-        while True:
-            page, cursor = await self.scroll(
-                filter=scope_filter,
-                limit=500,
-                cursor=cursor,
-                output_fields=SEARCH_TAG_UPDATE_OUTPUT_FIELDS,
-                ctx=ctx,
-            )
-            for record in page:
-                if isinstance(record.get("uri"), str) and record["uri"]:
-                    records_by_uri.setdefault(record["uri"], []).append(record)
-            if cursor is None:
-                break
-
-        matched: List[Dict[str, Any]] = []
-        for target_uri, target_levels in targets:
-            uri_records = records_by_uri.get(target_uri, [])
-            if target_levels is None:
-                if len(uri_records) == 1:
-                    matched.append(uri_records[0])
-            else:
-                allowed = set(target_levels)
-                matched.extend(r for r in uri_records if r.get("level") in allowed)
-        return await self._apply_search_tag_updates(
-            matched,
-            tags,
-            mode=mode,
-            ctx=ctx,
-            raise_on_failure="Failed to update search tags",
-        )
 
     async def query(
         self,

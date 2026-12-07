@@ -1200,22 +1200,22 @@ async def test_set_tags_recursive_directory_updates_descendants(monkeypatch):
             del uri, ctx
             raise AssertionError("recursive tag updates should use store batch update API")
 
-        async def update_search_tags_batch(
-            self, targets, tags, *, mode: str, scope_uri=None, ctx=None
+        async def update_search_tags(
+            self, uri, tags, *, mode: str, levels=None, targets=None, ctx=None
         ):
-            del ctx
+            del levels, ctx
             self.batch_calls.append(
                 (
                     [
-                        (uri, list(levels) if levels is not None else None)
-                        for uri, levels in targets
+                        (item_uri, list(lvls) if lvls is not None else None)
+                        for item_uri, lvls in (targets or [])
                     ],
                     list(tags),
                     mode,
-                    scope_uri,
+                    uri,
                 )
             )
-            return [{"uri": uri} for uri, _ in targets]
+            return [{"uri": item_uri} for item_uri, _ in (targets or [])]
 
     fake_store = _FakeVectorStore()
     fake_vfs.vector_store = fake_store
@@ -1275,11 +1275,11 @@ async def test_set_tags_recursive_directory_all_missing_vector_records_returns_z
         def __init__(self):
             self.batch_calls = []
 
-        async def update_search_tags_batch(
-            self, targets, tags, *, mode: str, scope_uri=None, ctx=None
+        async def update_search_tags(
+            self, uri, tags, *, mode: str, levels=None, targets=None, ctx=None
         ):
-            del ctx
-            self.batch_calls.append((list(targets), list(tags), mode, scope_uri))
+            del levels, ctx
+            self.batch_calls.append((list(targets or []), list(tags), mode, uri))
             return []
 
     fake_store = _FakeVectorStore()

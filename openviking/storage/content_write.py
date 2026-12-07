@@ -17,6 +17,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional
 from uuid import uuid4
 
+from openviking.concurrency import bounded_map
 from openviking.core.context import ContextLevel
 from openviking.core.namespace import (
     classify_uri,
@@ -28,6 +29,9 @@ from openviking.core.namespace_policy import (
     NamespaceProcessingMode,
     namespace_policy_for_uri,
 )
+from openviking.core.path_variables import resolve_path_variables
+from openviking.core.uri_validation import validate_request_viking_uri
+from openviking.observability.log_safety import safe_uri_for_log
 from openviking.privacy.sanitizer import PrivacySanitizer
 from openviking.resource.processing_mode import (
     DEFAULT_PROCESSING_MODE,
@@ -35,6 +39,7 @@ from openviking.resource.processing_mode import (
     normalize_processing_mode,
 )
 from openviking.resource.watch_storage import is_watch_task_control_uri
+from openviking.server.error_mapping import map_exception
 from openviking.server.identity import RequestContext, Role
 from openviking.service.task_domain import collect_queue_work_errors
 from openviking.service.task_tracker import (
@@ -113,6 +118,7 @@ from openviking_cli.exceptions import (
     InvalidArgumentError,
     NotFoundError,
     OpenVikingError,
+    PermissionDeniedError,
 )
 from openviking_cli.utils import VikingURI
 from openviking_cli.utils.logger import get_logger
@@ -925,8 +931,8 @@ class ContentWriteCoordinator:
                             final_content = prepared.final_bytes
                             committed_resource_plans.append(prepared)
                         if not final_content.strip() and operation.get("conflict_tags") is not None:
-                            await self._upsert_uri_tags(
-                                uri=uri, tags=operation["conflict_tags"], mode="append", ctx=ctx
+                            await self._require_tag_store().update_search_tags(
+                                uri, operation["conflict_tags"], mode="append", ctx=ctx
                             )
                         if (
                             not file_only
@@ -1385,6 +1391,30 @@ class ContentWriteCoordinator:
                     details={"queue_status": queue_status},
                 )
 
+    def _normalize_tag_request(self, tags: list[str], mode: str) -> tuple[list[str], str]:
+        self._validate_tag_mode(mode)
+        if mode == "clear":
+            return [], "replace"
+        if mode == "append":
+            return [normalize_search_tag(tag) for tag in tags], "append"
+        return normalize_search_tags(tags, discard_invalid=True), mode
+
+    @staticmethod
+    def _resolve_tag_target(uri: str, *, is_dir: bool) -> tuple[str, list[int] | None]:
+        if is_dir:
+            return uri.rstrip("/"), [0, 1]
+        if uri.endswith("/.abstract.md") or uri.endswith("/.overview.md"):
+            parent = VikingURI(uri).parent
+            if parent is not None:
+                return parent.uri.rstrip("/"), [0 if uri.endswith("/.abstract.md") else 1]
+        return uri, None
+
+    def _require_tag_store(self):
+        store = self._viking_fs._get_vector_store()
+        if not store:
+            raise RuntimeError("Vector store not initialized. Call OpenViking.initialize() first.")
+        return store
+
     async def set_tags(
         self,
         *,
@@ -1394,22 +1424,18 @@ class ContentWriteCoordinator:
         recursive: bool = False,
         ctx: RequestContext,
     ) -> Dict[str, Any]:
-        self._validate_tag_mode(mode)
+        normalized_tags, storage_mode = self._normalize_tag_request(tags, mode)
         normalized_uri = self._validate_uri_path(uri, field_name="uri")
-        requested_mode = mode
-        if requested_mode == "clear":
-            normalized_tags = []
-        elif requested_mode == "append":
-            normalized_tags = [normalize_search_tag(tag) for tag in tags]
-        else:
-            normalized_tags = normalize_search_tags(tags, discard_invalid=True)
         if not namespace_policy_for_uri(normalized_uri).supports_tags:
             raise InvalidArgumentError(f"tags are not supported for namespace: {normalized_uri}")
         await self._viking_fs._ensure_access(normalized_uri, ctx, action=AclAction.WRITE)
-        stat = await self._safe_stat(normalized_uri, ctx=ctx)
+        namespace_ctx = replace(ctx, bypass_acl=True)
+        stat = await self._safe_stat(normalized_uri, ctx=namespace_ctx)
         context_type = context_type_for_uri(normalized_uri)
-        root_uri = await self._resolve_root_uri(normalized_uri, ctx=ctx)
-        if requested_mode == "replace" and not normalized_tags:
+        root_uri = await self._resolve_root_uri(
+            normalized_uri, ctx=namespace_ctx, stat_cache={normalized_uri: stat}
+        )
+        if mode == "replace" and not normalized_tags:
             return self._build_tags_result(
                 uri=normalized_uri,
                 updated_uris=[],
@@ -1418,28 +1444,282 @@ class ContentWriteCoordinator:
                 root_uri=root_uri,
                 context_type=context_type,
                 tags=normalized_tags,
-                mode=requested_mode,
+                mode=mode,
             )
-        storage_mode = "replace" if requested_mode == "clear" else requested_mode
-        if stat.get("isDir"):
-            result = await self._set_directory_tags(
-                uri=normalized_uri,
-                tags=normalized_tags,
+
+        is_dir = bool(stat.get("isDir"))
+        store = self._require_tag_store()
+        if is_dir and recursive:
+            dir_targets = await self._collect_directory_tag_targets(
+                uri=normalized_uri, recursive=True, ctx=ctx
+            )
+            if not dir_targets:
+                raise NotFoundError(normalized_uri, "semantic file")
+            await self._viking_fs._ensure_access_many(
+                [str(target["uri"]) for target in dir_targets],
+                ctx,
+                action=AclAction.WRITE,
+            )
+            updated_records = await store.update_search_tags(
+                normalized_uri.rstrip("/"),
+                normalized_tags,
                 mode=storage_mode,
-                recursive=recursive,
+                targets=[
+                    (str(target["uri"]), target.get("levels"))  # type: ignore[misc]
+                    for target in dir_targets
+                ],
                 ctx=ctx,
             )
+            applied_uris = [str(r["uri"]) for r in updated_records if r.get("uri")]
+            matched_uris = set(applied_uris)
+            skipped_count = sum(
+                1 for target in dir_targets if str(target["uri"]) not in matched_uris
+            )
+            result_root = normalized_uri
         else:
-            result = await self._set_single_uri_tags(
-                uri=normalized_uri,
-                root_uri=root_uri,
-                tags=normalized_tags,
-                mode=storage_mode,
-                ctx=ctx,
+            target_uri, levels = self._resolve_tag_target(normalized_uri, is_dir=is_dir)
+            if is_dir:
+                await self._viking_fs._ensure_access_many([target_uri], ctx, action=AclAction.WRITE)
+            update_kwargs: Dict[str, Any] = {"mode": storage_mode, "ctx": ctx}
+            if levels is not None:
+                update_kwargs["levels"] = levels
+            updated_records = await store.update_search_tags(
+                target_uri,
+                normalized_tags,
+                **update_kwargs,
             )
-        result["mode"] = requested_mode
-        result["tags"] = normalized_tags
-        return result
+            applied_uris = [str(r["uri"]) for r in updated_records if r.get("uri")]
+            skipped_count = 0 if applied_uris else 1
+            result_root = normalized_uri if is_dir else root_uri
+
+        return self._build_tags_result(
+            uri=normalized_uri,
+            updated_uris=applied_uris,
+            skipped_count=skipped_count,
+            failed_count=0,
+            root_uri=result_root,
+            context_type=context_type,
+            tags=normalized_tags,
+            mode=mode,
+        )
+
+    async def batch_set_tags(
+        self,
+        *,
+        uris: list[str],
+        tags: list[str],
+        mode: str = "replace",
+        recursive: bool = False,
+        ctx: RequestContext,
+    ) -> Dict[str, Any]:
+        """Batch-validate and update retrieval tags across 1..50 URIs with per-item error isolation."""
+        if not 1 <= len(uris) <= 50:
+            raise InvalidArgumentError("uris must contain between 1 and 50 items")
+
+        def _format_failure(target_uri: str, exc: Exception) -> Dict[str, Any]:
+            error = map_exception(exc, resource=target_uri)
+            if error is None:
+                logger.debug(
+                    "Batch tag update failed",
+                    extra={
+                        "target_id": safe_uri_for_log(target_uri),
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                error = OpenVikingError("Tag update failed", code="INTERNAL")
+            return {
+                "uri": target_uri,
+                "error": {"code": error.code, "message": error.message},
+            }
+
+        ordered: dict[str, Exception | None] = {}
+        for raw_uri in uris:
+            try:
+                normalized = validate_safe_viking_uri_path(
+                    validate_request_viking_uri(resolve_path_variables(raw_uri), ctx)
+                )
+                ordered.setdefault(normalized, None)
+            except Exception as exc:
+                ordered.setdefault(raw_uri, exc)
+
+        if len(ordered) == 1:
+            only_uri, err = next(iter(ordered.items()))
+            try:
+                if err is not None:
+                    raise err
+                item = await self.set_tags(
+                    uri=only_uri, tags=tags, mode=mode, recursive=recursive, ctx=ctx
+                )
+                return {"items": [item], "failed": []}
+            except Exception as exc:
+                failed = _format_failure(only_uri, exc)
+                if failed["error"]["code"] == "INTERNAL":
+                    logger.error(
+                        "Batch tag update encountered internal failures",
+                        extra={"total": 1, "failed": 1},
+                    )
+                return {"items": [], "failed": [failed]}
+
+        outcomes: dict[str, tuple[bool, Dict[str, Any]]] = {}
+        try:
+            normalized_tags, storage_mode = self._normalize_tag_request(tags, mode)
+        except Exception as tag_exc:
+            for target_uri, err in ordered.items():
+                outcomes[target_uri] = (False, _format_failure(target_uri, err or tag_exc))
+            acl_candidates: list[str] = []
+        else:
+            acl_candidates = []
+            for target_uri, err in ordered.items():
+                if err is not None:
+                    outcomes[target_uri] = (False, _format_failure(target_uri, err))
+                elif not namespace_policy_for_uri(target_uri).supports_tags:
+                    outcomes[target_uri] = (
+                        False,
+                        _format_failure(
+                            target_uri,
+                            InvalidArgumentError(
+                                f"tags are not supported for namespace: {target_uri}"
+                            ),
+                        ),
+                    )
+                else:
+                    acl_candidates.append(target_uri)
+
+        if acl_candidates:
+            access = await self._viking_fs._can_access_many(
+                acl_candidates, ctx, action=AclAction.WRITE
+            )
+            permitted_uris: list[str] = []
+            for target_uri in acl_candidates:
+                if not access.get(target_uri, False):
+                    outcomes[target_uri] = (
+                        False,
+                        _format_failure(
+                            target_uri,
+                            PermissionDeniedError(
+                                f"Access denied for {target_uri}: write permission required",
+                                resource=target_uri,
+                            ),
+                        ),
+                    )
+                else:
+                    permitted_uris.append(target_uri)
+
+            namespace_ctx = replace(ctx, bypass_acl=True)
+            root_stat_cache: dict[str, Dict[str, Any] | asyncio.Task[Dict[str, Any]]] = {}
+
+            async def _preflight(target_uri: str) -> Optional[Dict[str, Any]]:
+                try:
+                    await self._viking_fs._ensure_access(
+                        target_uri, namespace_ctx, action=AclAction.WRITE
+                    )
+                    stat = await self._safe_stat(target_uri, ctx=namespace_ctx)
+                    root_stat_cache[target_uri] = stat
+                    root_uri = await self._resolve_root_uri(
+                        target_uri, ctx=namespace_ctx, stat_cache=root_stat_cache
+                    )
+                    return {
+                        "uri": target_uri,
+                        "is_dir": bool(stat.get("isDir")),
+                        "root_uri": root_uri,
+                    }
+                except Exception as exc:
+                    outcomes[target_uri] = (False, _format_failure(target_uri, exc))
+                    return None
+
+            preflight_items = [
+                item
+                for item in await bounded_map(permitted_uris, _preflight, concurrency=8)
+                if item is not None
+            ]
+
+            flat_items: list[tuple[Dict[str, Any], str, list[int] | None]] = []
+            recursive_items: list[Dict[str, Any]] = []
+            for item in preflight_items:
+                item_uri = item["uri"]
+                if mode == "replace" and not normalized_tags:
+                    outcomes[item_uri] = (
+                        True,
+                        self._build_tags_result(
+                            uri=item_uri,
+                            updated_uris=[],
+                            skipped_count=1,
+                            failed_count=0,
+                            root_uri=item["root_uri"],
+                            context_type=context_type_for_uri(item_uri),
+                            tags=normalized_tags,
+                            mode=mode,
+                        ),
+                    )
+                elif item["is_dir"] and recursive:
+                    recursive_items.append(item)
+                else:
+                    vec_uri, levels = self._resolve_tag_target(item_uri, is_dir=item["is_dir"])
+                    flat_items.append((item, vec_uri, levels))
+
+            if flat_items:
+                try:
+                    store = self._require_tag_store()
+                    updated_records = await store.update_search_tags(
+                        None,
+                        normalized_tags,
+                        mode=storage_mode,
+                        targets=[(vec_uri, levels) for _, vec_uri, levels in flat_items],
+                        ctx=ctx,
+                    )
+                except Exception as exc:
+                    for item, _, _ in flat_items:
+                        outcomes[item["uri"]] = (False, _format_failure(item["uri"], exc))
+                else:
+                    records_by_uri: Dict[str, list[Dict[str, Any]]] = defaultdict(list)
+                    for record in updated_records:
+                        if record.get("uri"):
+                            records_by_uri[str(record["uri"])].append(record)
+                    for item, vec_uri, levels in flat_items:
+                        item_uri = item["uri"]
+                        matched = [
+                            str(r["uri"])
+                            for r in records_by_uri.get(vec_uri, [])
+                            if levels is None or r.get("level") in levels
+                        ]
+                        outcomes[item_uri] = (
+                            True,
+                            self._build_tags_result(
+                                uri=item_uri,
+                                updated_uris=matched,
+                                skipped_count=0 if matched else 1,
+                                failed_count=0,
+                                root_uri=item_uri if item["is_dir"] else item["root_uri"],
+                                context_type=context_type_for_uri(item_uri),
+                                tags=normalized_tags,
+                                mode=mode,
+                            ),
+                        )
+
+            async def _apply_recursive(item: Dict[str, Any]) -> None:
+                item_uri = item["uri"]
+                try:
+                    outcomes[item_uri] = (
+                        True,
+                        await self.set_tags(
+                            uri=item_uri, tags=tags, mode=mode, recursive=True, ctx=ctx
+                        ),
+                    )
+                except Exception as exc:
+                    outcomes[item_uri] = (False, _format_failure(item_uri, exc))
+
+            if recursive_items:
+                await bounded_map(recursive_items, _apply_recursive, concurrency=4)
+
+        items_out = [outcomes[u][1] for u in ordered if outcomes[u][0]]
+        failed_out = [outcomes[u][1] for u in ordered if not outcomes[u][0]]
+        unexpected = sum(item["error"]["code"] == "INTERNAL" for item in failed_out)
+        if unexpected:
+            logger.error(
+                "Batch tag update encountered internal failures",
+                extra={"total": len(ordered), "failed": unexpected},
+            )
+        return {"items": items_out, "failed": failed_out}
 
     def _build_write_result(
         self,
@@ -1945,7 +2225,9 @@ class ContentWriteCoordinator:
             )
             if resolve_conflicts and not final_bytes.strip() and conflict_tags is not None:
                 # Empty bodies can skip vector upserts, leaving stale tags.
-                await self._upsert_uri_tags(uri=uri, tags=conflict_tags, mode="append", ctx=ctx)
+                await self._require_tag_store().update_search_tags(
+                    uri, conflict_tags, mode="append", ctx=ctx
+                )
             has_index_work = bool(
                 prepared.plan.direct_index_actions or prepared.plan.file_refresh is not None
             )
@@ -2691,122 +2973,14 @@ class ContentWriteCoordinator:
             return False
         return bool(getattr(self._vikingdb, "has_queue_manager", False))
 
-    async def _set_single_uri_tags(
-        self,
-        *,
-        uri: str,
-        root_uri: str,
-        tags: list[str],
-        mode: str,
-        ctx: RequestContext,
-    ) -> Dict[str, Any]:
-        context_type = context_type_for_uri(uri)
-        target_uri = uri
-        levels: list[int] | None = None
-        if uri.endswith("/.abstract.md"):
-            parent = VikingURI(uri).parent
-            if parent is not None:
-                target_uri = parent.uri.rstrip("/")
-                levels = [0]
-        elif uri.endswith("/.overview.md"):
-            parent = VikingURI(uri).parent
-            if parent is not None:
-                target_uri = parent.uri.rstrip("/")
-                levels = [1]
-        updated_uris = await self._upsert_uri_tags(
-            uri=target_uri,
-            tags=tags,
-            mode=mode,
-            ctx=ctx,
-            levels=levels,
-        )
-        return self._build_tags_result(
-            uri=uri,
-            updated_uris=updated_uris,
-            skipped_count=0 if updated_uris else 1,
-            failed_count=0,
-            root_uri=root_uri,
-            context_type=context_type,
-            tags=tags,
-            mode=mode,
-        )
-
-    async def _set_directory_tags(
-        self,
-        *,
-        uri: str,
-        tags: list[str],
-        mode: str,
-        recursive: bool,
-        ctx: RequestContext,
-    ) -> Dict[str, Any]:
-        updated_targets = await self._collect_directory_tag_targets(
-            uri=uri, recursive=recursive, ctx=ctx
-        )
-
-        if not updated_targets:
-            raise NotFoundError(uri, "semantic file")
-
-        await self._viking_fs._ensure_access_many(
-            [str(target["uri"]) for target in updated_targets],
-            ctx,
-            action=AclAction.WRITE,
-        )
-
-        store = self._viking_fs._get_vector_store()
-        if not store:
-            raise RuntimeError("Vector store not initialized. Call OpenViking.initialize() first.")
-
-        if not recursive:
-            target = updated_targets[0]
-            applied_uris = await self._upsert_uri_tags(
-                uri=str(target["uri"]),
-                tags=tags,
-                mode=mode,
-                ctx=ctx,
-                levels=target.get("levels"),  # type: ignore[arg-type]
-            )
-            skipped_count = 0 if applied_uris else 1
-        else:
-            batch_targets = [
-                (str(target["uri"]), target.get("levels"))  # type: ignore[misc]
-                for target in updated_targets
-            ]
-            updated_records = await store.update_search_tags_batch(
-                batch_targets,
-                tags,
-                mode=mode,
-                scope_uri=uri.rstrip("/"),
-                ctx=ctx,
-            )
-            applied_uris = [str(record["uri"]) for record in updated_records if record.get("uri")]
-            matched_uris = set(applied_uris)
-            skipped_count = sum(
-                1 for target in updated_targets if str(target["uri"]) not in matched_uris
-            )
-
-        context_type = context_type_for_uri(uri)
-        return self._build_tags_result(
-            uri=uri,
-            updated_uris=applied_uris,
-            skipped_count=skipped_count,
-            failed_count=0,
-            root_uri=uri,
-            context_type=context_type,
-            tags=tags,
-            mode=mode,
-        )
-
     async def _collect_directory_tag_targets(
         self,
         *,
         uri: str,
-        recursive: bool,
+        recursive: bool = True,
         ctx: RequestContext,
     ) -> list[dict[str, object]]:
-        if not recursive:
-            return [{"uri": uri.rstrip("/"), "levels": [0, 1]}]
-
+        del recursive
         entries = await self._viking_fs.tree(
             uri,
             ctx=ctx,
@@ -2842,32 +3016,6 @@ class ContentWriteCoordinator:
             deduped.append({"uri": directory_uri, "levels": sorted(levels)})
         return deduped
 
-    async def _upsert_uri_tags(
-        self,
-        *,
-        uri: str,
-        tags: list[str],
-        mode: str,
-        ctx: RequestContext,
-        levels: list[int] | None = None,
-    ) -> list[str]:
-        store = self._viking_fs._get_vector_store()
-        if not store:
-            raise RuntimeError("Vector store not initialized. Call OpenViking.initialize() first.")
-        if levels:
-            updated_records = await store.update_search_tags(
-                uri,
-                tags,
-                mode=mode,
-                levels=levels,
-                ctx=ctx,
-            )
-            return [str(record.get("uri")) for record in updated_records if record.get("uri")]
-        updated_records = await store.update_search_tags(uri, tags, mode=mode, ctx=ctx)
-        if not updated_records:
-            return []
-        return [str(record.get("uri")) for record in updated_records if record.get("uri")]
-
     async def _resolve_root_uri(
         self,
         uri: str,
@@ -2876,6 +3024,7 @@ class ContentWriteCoordinator:
         _allow_not_found: bool = False,
         anchor_to_parent: bool = False,
         validate_storage: bool = True,
+        stat_cache: Optional[dict[str, Dict[str, Any] | asyncio.Task[Dict[str, Any]]]] = None,
     ) -> str:
         parsed = VikingURI(uri)
         parts = [part for part in parsed.full_path.split("/") if part]
@@ -2941,7 +3090,17 @@ class ContentWriteCoordinator:
                     root_uri = parent.uri
 
         if validate_storage:
-            stat = await self._safe_stat(root_uri, ctx=ctx, allow_not_found=_allow_not_found)
+            if stat_cache is not None and root_uri in stat_cache:
+                cached = stat_cache[root_uri]
+                stat = cached if isinstance(cached, dict) else await cached
+            elif stat_cache is not None:
+                task = asyncio.create_task(
+                    self._safe_stat(root_uri, ctx=ctx, allow_not_found=_allow_not_found)
+                )
+                stat_cache[root_uri] = task
+                stat = await task
+            else:
+                stat = await self._safe_stat(root_uri, ctx=ctx, allow_not_found=_allow_not_found)
             if stat.get("not_found") or not stat.get("isDir"):
                 parent = VikingURI(uri).parent
                 if parent is None:

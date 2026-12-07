@@ -3,12 +3,14 @@
 """Core filesystem operations mixin for VikingFS."""
 
 import asyncio
+import fnmatch
 import inspect
 import math
 import time
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Dict, List, Literal, Optional, Sequence, Union
 
 from openviking.concurrency import FILE_TASK_CONCURRENCY, bounded_map
@@ -16,6 +18,7 @@ from openviking.core.context import ContextLevel
 from openviking.core.namespace import (
     is_hidden_by_actor_peer_view,
     may_include_hidden_actor_peers,
+    uri_leaf_name,
     uri_parts,
 )
 from openviking.observability.log_safety import safe_path_for_log, safe_uri_for_log, short_hash
@@ -41,7 +44,7 @@ from openviking.storage.abstract_overview import (
     rewrite_abstract_overview_for_transfer,
 )
 from openviking.storage.acl import AclAction, AclLevel, is_acl_uri
-from openviking.storage.expr import And, Eq, PathScope, RawDSL
+from openviking.storage.expr import And, Eq, In, PathScope, RawDSL
 from openviking.storage.internal_names import is_storage_internal_name
 from openviking.storage.vector_ids import is_vector_record_id, vector_record_id
 from openviking.storage.viking_fs._base import (
@@ -50,6 +53,7 @@ from openviking.storage.viking_fs._base import (
     _is_directory_not_empty_error,
     logger,
 )
+from openviking.utils.tags import normalize_search_tags
 from openviking.utils.time_utils import format_iso8601, parse_iso_datetime
 from openviking_cli.exceptions import (
     InvalidArgumentError,
@@ -144,6 +148,81 @@ def _rel_path_sort_key(uri: str, root_uri: str) -> List[str]:
     else:
         rel_path = normalized_uri
     return [part for part in rel_path.split("/") if part and part != "."]
+
+
+def _extract_required_tags(tag_filter: Optional[Dict[str, Any]]) -> List[str]:
+    if not isinstance(tag_filter, dict):
+        return []
+    op = tag_filter.get("op")
+    if op == "must" and tag_filter.get("field") == "search_tags":
+        return [str(v) for v in tag_filter.get("conds") or [] if isinstance(v, str)]
+    if op == "and":
+        return [t for cond in tag_filter.get("conds") or [] for t in _extract_required_tags(cond)]
+    return []
+
+
+def _glob_segments_match(path_parts: Sequence[str], pat_parts: Sequence[str]) -> bool:
+    @lru_cache(maxsize=None)
+    def _match(pi: int, qi: int) -> bool:
+        if qi == len(pat_parts):
+            return pi == len(path_parts)
+        if pat_parts[qi] == "**":
+            return _match(pi, qi + 1) or (pi < len(path_parts) and _match(pi + 1, qi))
+        if pi == len(path_parts):
+            return False
+        return fnmatch.fnmatchcase(path_parts[pi], pat_parts[qi]) and _match(pi + 1, qi + 1)
+
+    return _match(0, 0)
+
+
+def extract_entry_tags(
+    records: Sequence[Dict[str, Any]], *, is_dir: bool
+) -> tuple[List[str], Optional[str]]:
+    """Merge normalized search_tags for a node and capture its L2 abstract if projected."""
+    levels = {0, 1} if is_dir else {2}
+    found_tags: List[str] = []
+    file_abstract: Optional[str] = None
+    for record in sorted(records, key=lambda item: item.get("level", 99)):
+        if record.get("level") not in levels:
+            continue
+        for tag in normalize_search_tags(record.get("search_tags"), discard_invalid=True):
+            if tag not in found_tags:
+                found_tags.append(tag)
+        if not is_dir and file_abstract is None and "abstract" in record:
+            file_abstract = str(record.get("abstract") or "").strip()
+    return found_tags, file_abstract
+
+
+def _sort_listing_entries(
+    entries: List[Dict[str, Any]],
+    *,
+    recursive: bool,
+    sort_by: Optional[str],
+    sort_order: str,
+) -> List[Dict[str, Any]]:
+    desc = sort_order == "desc"
+    field = "rel_path" if recursive else "name"
+
+    def name_key(entry: Dict[str, Any]) -> tuple[str, str]:
+        val = str(entry.get(field) or entry.get("uri") or "")
+        return (val.lower(), val)
+
+    if sort_by in {"name", "mtime"}:
+        ordered: List[Dict[str, Any]] = []
+        for is_dir in (True, False):
+            group = [e for e in entries if bool(e.get("isDir", False)) is is_dir]
+            if sort_by == "mtime":
+                group.sort(key=lambda e: name_key(e)[0])
+                group.sort(
+                    key=lambda e: str(e.get("modTime") or e.get("mtime") or ""), reverse=desc
+                )
+            else:
+                group.sort(key=name_key, reverse=desc)
+            ordered.extend(group)
+        return ordered
+    if recursive:
+        return sorted(entries, key=name_key)
+    return sorted(entries, key=lambda e: (not bool(e.get("isDir", False)), *name_key(e)))
 
 
 @dataclass(frozen=True)
@@ -1343,6 +1422,194 @@ class _OpsMixin:
                 raise NotFoundError(u, "directory")
         return (ctx, paths[0]) if single else (ctx, dict(zip(uris, paths, strict=True)))
 
+    async def _list_tagged_entries(
+        self,
+        uri: str,
+        normalized_tags: List[str],
+        *,
+        ctx: RequestContext,
+        include_tags: bool = True,
+        recursive: bool = False,
+        directories_only: bool = False,
+        show_all_hidden: bool = False,
+        level_limit: Optional[int] = None,
+        offset: int = 0,
+        node_limit: Optional[int] = 1000,
+        sort_by: Optional[str] = None,
+        sort_order: str = "asc",
+        pattern: Optional[str] = None,
+        collect_file_abstracts: Optional[Dict[str, str]] = None,
+        vector_store: Any = None,
+    ) -> tuple[List[Dict[str, Any]], bool]:
+        """Resolve tag-filtered ls/tree/glob entries by querying the vector index first."""
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
+        if sort_by not in {None, "name", "mtime"}:
+            raise ValueError("sort_by must be 'name' or 'mtime'")
+        if sort_order not in {"asc", "desc"}:
+            raise ValueError("sort_order must be 'asc' or 'desc'")
+
+        auth_ctx = self.authorize_read(self._ctx_or_default(ctx), [uri])
+        await self._ensure_traversable(uri, auth_ctx)
+        try:
+            root_stat = await self._async_agfs.stat(self._uri_to_path(uri, ctx=auth_ctx))
+        except Exception as exc:
+            if is_not_found_error(exc):
+                raise NotFoundError(uri, "directory") from exc
+            raise
+        root_is_dir = bool(root_stat.get("isDir", False)) if isinstance(root_stat, dict) else False
+        if (
+            not root_is_dir
+            and auth_ctx.data_access is not None
+            and self._access_decision(uri, auth_ctx) is AccessDecision.CONTAINER
+        ):
+            raise PermissionDeniedError(
+                "GLOBAL_ACCESS_DENIED: only directories are traversable", resource=uri
+            )
+        store = vector_store if vector_store is not None else self._get_vector_store()
+        if store is None or (not root_is_dir and (offset > 0 or directories_only or pattern)):
+            return [], False
+
+        normalized_root = _normalize_uri_for_glob(uri)
+        root_prefix = "viking://" if normalized_root == "viking://" else f"{normalized_root}/"
+        if pattern is not None:
+            scope: Any = self._remote_glob_filter(uri, pattern)
+        elif root_is_dir:
+            scope = PathScope("uri", normalized_root, depth=-1 if recursive else 1)
+        else:
+            scope = Eq("uri", normalized_root)
+        output_fields = ["uri", "level", "search_tags"] + (
+            ["abstract"] if collect_file_abstracts is not None else []
+        )
+        records_by_uri: Dict[str, List[Dict[str, Any]]] = {}
+        abstract_projected = collect_file_abstracts is not None
+        cursor: Optional[str] = None
+        while True:
+            page, cursor = await store.scroll(
+                filter=And(
+                    [
+                        scope,
+                        In("search_tags", normalized_tags),
+                        In("level", [0, 1] if directories_only else [0, 1, 2]),
+                    ]
+                ),
+                limit=500,
+                cursor=cursor,
+                output_fields=output_fields,
+                ctx=auth_ctx,
+            )
+            for record in page:
+                if record.get("level") == 2 and "abstract" not in record:
+                    abstract_projected = False
+                record_uri = record.get("uri")
+                if isinstance(record_uri, str) and record_uri:
+                    records_by_uri.setdefault(record_uri.rstrip("/") or "viking://", []).append(
+                        record
+                    )
+            if cursor is None:
+                break
+
+        required_tags = set(normalized_tags)
+        pat_parts = _normalize_glob_path(pattern).split("/") if pattern is not None else None
+        candidates: List[tuple[str, str]] = []
+        for candidate_uri, uri_records in records_by_uri.items():
+            if root_is_dir:
+                if candidate_uri == normalized_root or not candidate_uri.startswith(root_prefix):
+                    continue
+                rel_path = candidate_uri[len(root_prefix) :]
+                segments = rel_path.split("/")
+                if (
+                    not rel_path
+                    or (not recursive and len(segments) != 1)
+                    or (recursive and level_limit is not None and len(segments) > level_limit)
+                    or any(is_storage_internal_name(part) for part in segments)
+                    or (pat_parts is not None and not _glob_segments_match(segments, pat_parts))
+                ):
+                    continue
+                name = segments[-1]
+            else:
+                if candidate_uri != normalized_root or any(
+                    is_storage_internal_name(part) for part in uri_parts(candidate_uri)
+                ):
+                    continue
+                name = rel_path = uri_leaf_name(candidate_uri)
+            if not self._is_accessible(candidate_uri, auth_ctx):
+                continue
+            dir_match = required_tags.issubset(extract_entry_tags(uri_records, is_dir=True)[0])
+            file_match = (not directories_only) and required_tags.issubset(
+                extract_entry_tags(uri_records, is_dir=False)[0]
+            )
+            if (not dir_match and not file_match) or (
+                not dir_match and not show_all_hidden and name.startswith(".")
+            ):
+                continue
+            if (
+                pattern is not None
+                and not show_all_hidden
+                and any(part.startswith(".") for part in rel_path.split("/"))
+            ):
+                continue
+            candidates.append((candidate_uri, rel_path))
+
+        if not candidates:
+            return [], False
+        permissions = await self._permissions_many([c[0] for c in candidates], auth_ctx)
+        permitted = [c for c in candidates if permissions.get(c[0]) is not None]
+        if not permitted:
+            return [], False
+
+        async def _hydrate(item: tuple[str, str]) -> Optional[Dict[str, Any]]:
+            candidate_uri, rel_path = item
+            if not root_is_dir and candidate_uri == normalized_root:
+                raw_stat = root_stat
+            else:
+                try:
+                    raw_stat = await self._async_agfs.stat(
+                        self._uri_to_path(candidate_uri, ctx=auth_ctx)
+                    )
+                except Exception as exc:
+                    if is_not_found_error(exc):
+                        return None
+                    raise
+            stat_data = dict(raw_stat) if isinstance(raw_stat, dict) else {}
+            is_dir = bool(stat_data.get("isDir", False))
+            name = str(stat_data.get("name") or uri_leaf_name(candidate_uri))
+            if (directories_only and not is_dir) or (
+                not is_dir and name.startswith(".") and not show_all_hidden
+            ):
+                return None
+            entry_tags, file_abstract = extract_entry_tags(
+                records_by_uri.get(candidate_uri, []), is_dir=is_dir
+            )
+            if not required_tags.issubset(entry_tags):
+                return None
+            entry = self._normalize_ls_entry(stat_data)
+            permission = permissions[candidate_uri]
+            entry.update(
+                name=name,
+                uri=candidate_uri,
+                access=permission.value if permission is not None else "read",
+            )
+            if recursive and pattern is None:
+                entry["rel_path"] = rel_path
+            if include_tags:
+                entry["tags"] = entry_tags
+            if abstract_projected and not is_dir and collect_file_abstracts is not None:
+                collect_file_abstracts[candidate_uri] = file_abstract or ""
+            return entry
+
+        hydrated = await bounded_map(permitted, _hydrate, concurrency=FILE_TASK_CONCURRENCY)
+        entries = [e for e in hydrated if e is not None]
+        if pattern is not None:
+            entries.sort(key=lambda e: _rel_path_sort_key(str(e["uri"]), uri))
+        else:
+            entries = _sort_listing_entries(
+                entries, recursive=recursive, sort_by=sort_by, sort_order=sort_order
+            )
+        if node_limit is None or node_limit <= 0:
+            return entries[offset:], False
+        return entries[offset : offset + node_limit], len(entries) > offset + node_limit
+
     async def glob(
         self,
         pattern: str,
@@ -1354,6 +1621,7 @@ class _OpsMixin:
         force_fs: bool = False,
         *,
         validated_path: Optional[str] = None,
+        include_tags: bool = False,
     ) -> Dict:
         """File pattern matching, supports **/*.md recursive.
 
@@ -1370,6 +1638,7 @@ class _OpsMixin:
             ctx, path = await self._validate_glob_scope(uri, ctx)
         return_entries = extra_fields is not None
         aug_fields = list(extra_fields) if extra_fields else []
+        project_tags = include_tags or bool(tag_filter)
 
         if not force_fs:
             remote_result = await self._try_glob_vikingdb(
@@ -1379,10 +1648,44 @@ class _OpsMixin:
                 return_entries=return_entries,
                 extra_fields=aug_fields,
                 tag_filter=tag_filter,
+                include_tags=project_tags,
                 ctx=ctx,
             )
             if remote_result is not None:
                 return remote_result
+
+            required_tags = _extract_required_tags(tag_filter)
+            vector_store = self._get_vector_store()
+            if (
+                required_tags
+                and "{" not in pattern
+                and vector_store is not None
+                and hasattr(vector_store, "scroll")
+            ):
+                try:
+                    entries, _ = await self._list_tagged_entries(
+                        uri,
+                        required_tags,
+                        ctx=ctx,
+                        include_tags=project_tags,
+                        recursive=True,
+                        node_limit=node_limit,
+                        pattern=pattern,
+                        vector_store=vector_store,
+                    )
+                except Exception as exc:
+                    logger.info(
+                        "glob tagged index lookup failed, falling back to fs: %s",
+                        type(exc).__name__,
+                    )
+                else:
+                    if return_entries:
+                        await self._augment_entries_extra_fields(entries, aug_fields, ctx=ctx)
+                        return {"matches": entries, "count": len(entries)}
+                    return {
+                        "matches": [_glob_match_uri(e["uri"], e.get("isDir")) for e in entries],
+                        "count": len(entries),
+                    }
 
         # Tag filtering happens in FSService on the local fallback path. Fetch
         # all matches so an early filesystem limit cannot discard later tagged
@@ -1482,6 +1785,7 @@ class _OpsMixin:
         return_entries: bool,
         extra_fields: List[str],
         tag_filter: Optional[Dict[str, Any]],
+        include_tags: bool = False,
         ctx: RequestContext,
     ) -> Optional[Dict[str, Any]]:
         if not await self._should_use_vikingdb_glob(
@@ -1523,6 +1827,7 @@ class _OpsMixin:
                 output_fields=self._remote_glob_output_fields(
                     extra_fields,
                     return_entries=return_entries,
+                    include_tags=include_tags,
                 ),
                 advance=advance,
                 ctx=ctx,
@@ -1535,6 +1840,7 @@ class _OpsMixin:
             records,
             root_uri=uri,
             ctx=ctx,
+            include_tags=include_tags,
         )
         entries.sort(key=lambda entry: _rel_path_sort_key(str(entry.get("uri", "")), uri))
         # search_by_random already enforced _tenant_filter (including acl_filter);
@@ -1635,12 +1941,15 @@ class _OpsMixin:
         extra_fields: List[str],
         *,
         return_entries: bool,
+        include_tags: bool = False,
     ) -> List[str]:
         fields = list(_REMOTE_GLOB_OUTPUT_FIELDS)
         if return_entries:
             for field in _REMOTE_GLOB_ENTRY_FIELDS:
                 if field not in fields:
                     fields.append(field)
+        if include_tags and "search_tags" not in fields:
+            fields.append("search_tags")
         local_only = _REMOTE_GLOB_LOCAL_STAT_FIELDS | _REMOTE_GLOB_LOCAL_COMPUTED_FIELDS
         for field in extra_fields:
             if field in local_only or field in fields:
@@ -1663,6 +1972,7 @@ class _OpsMixin:
         *,
         root_uri: str,
         ctx: RequestContext,
+        include_tags: bool = False,
     ) -> List[Dict[str, Any]]:
         seen: set[str] = set()
         entries: List[Dict[str, Any]] = []
@@ -1695,6 +2005,10 @@ class _OpsMixin:
             entry["uri"] = entry_uri
             entry["name"] = entry.get("name") or name
             entry["isDir"] = bool(is_dir)
+            if include_tags and "search_tags" in record:
+                entry["tags"] = normalize_search_tags(
+                    record.get("search_tags"), discard_invalid=True
+                )
             entries.append(entry)
         return entries
 
