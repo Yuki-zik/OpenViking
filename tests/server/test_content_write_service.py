@@ -725,6 +725,10 @@ class _FakeVikingFS:
     async def _ensure_access_many(self, uris, ctx, *, action):
         del uris, ctx, action
 
+    async def _can_access_many(self, uris, ctx, *, action):
+        del ctx, action
+        return dict.fromkeys(uris, True)
+
     async def delete_temp(self, temp_uri: str, ctx=None):
         del ctx
         self.delete_temp_calls.append(temp_uri)

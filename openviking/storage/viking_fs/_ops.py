@@ -193,38 +193,6 @@ def extract_entry_tags(
     return found_tags, file_abstract
 
 
-def _sort_listing_entries(
-    entries: List[Dict[str, Any]],
-    *,
-    recursive: bool,
-    sort_by: Optional[str],
-    sort_order: str,
-) -> List[Dict[str, Any]]:
-    desc = sort_order == "desc"
-    field = "rel_path" if recursive else "name"
-
-    def name_key(entry: Dict[str, Any]) -> tuple[str, str]:
-        val = str(entry.get(field) or entry.get("uri") or "")
-        return (val.lower(), val)
-
-    if sort_by in {"name", "mtime"}:
-        ordered: List[Dict[str, Any]] = []
-        for is_dir in (True, False):
-            group = [e for e in entries if bool(e.get("isDir", False)) is is_dir]
-            if sort_by == "mtime":
-                group.sort(key=lambda e: name_key(e)[0])
-                group.sort(
-                    key=lambda e: str(e.get("modTime") or e.get("mtime") or ""), reverse=desc
-                )
-            else:
-                group.sort(key=name_key, reverse=desc)
-            ordered.extend(group)
-        return ordered
-    if recursive:
-        return sorted(entries, key=name_key)
-    return sorted(entries, key=lambda e: (not bool(e.get("isDir", False)), *name_key(e)))
-
-
 @dataclass(frozen=True)
 class _TransferEntry:
     source_uri: str
@@ -1472,12 +1440,13 @@ class _OpsMixin:
 
         normalized_root = _normalize_uri_for_glob(uri)
         root_prefix = "viking://" if normalized_root == "viking://" else f"{normalized_root}/"
-        if pattern is not None:
-            scope: Any = self._remote_glob_filter(uri, pattern)
-        elif root_is_dir:
-            scope = PathScope("uri", normalized_root, depth=-1 if recursive else 1)
-        else:
-            scope = Eq("uri", normalized_root)
+        scope: Any = (
+            self._remote_glob_filter(uri, pattern)
+            if pattern is not None
+            else PathScope("uri", normalized_root, depth=-1 if recursive else 1)
+            if root_is_dir
+            else Eq("uri", normalized_root)
+        )
         output_fields = ["uri", "level", "search_tags"] + (
             ["abstract"] if collect_file_abstracts is not None else []
         )
@@ -1501,8 +1470,7 @@ class _OpsMixin:
             for record in page:
                 if record.get("level") == 2 and "abstract" not in record:
                     abstract_projected = False
-                record_uri = record.get("uri")
-                if isinstance(record_uri, str) and record_uri:
+                if isinstance(record_uri := record.get("uri"), str) and record_uri:
                     records_by_uri.setdefault(record_uri.rstrip("/") or "viking://", []).append(
                         record
                     )
@@ -1511,7 +1479,7 @@ class _OpsMixin:
 
         required_tags = set(normalized_tags)
         pat_parts = _normalize_glob_path(pattern).split("/") if pattern is not None else None
-        candidates: List[tuple[str, str]] = []
+        candidates: List[tuple[str, str, List[str], List[str], Optional[str]]] = []
         for candidate_uri, uri_records in records_by_uri.items():
             if root_is_dir:
                 if candidate_uri == normalized_root or not candidate_uri.startswith(root_prefix):
@@ -1524,6 +1492,11 @@ class _OpsMixin:
                     or (recursive and level_limit is not None and len(segments) > level_limit)
                     or any(is_storage_internal_name(part) for part in segments)
                     or (pat_parts is not None and not _glob_segments_match(segments, pat_parts))
+                    or (
+                        pattern is not None
+                        and not show_all_hidden
+                        and any(part.startswith(".") for part in segments)
+                    )
                 ):
                     continue
                 name = segments[-1]
@@ -1535,21 +1508,17 @@ class _OpsMixin:
                 name = rel_path = uri_leaf_name(candidate_uri)
             if not self._is_accessible(candidate_uri, auth_ctx):
                 continue
-            dir_match = required_tags.issubset(extract_entry_tags(uri_records, is_dir=True)[0])
-            file_match = (not directories_only) and required_tags.issubset(
-                extract_entry_tags(uri_records, is_dir=False)[0]
+            dir_tags, _ = extract_entry_tags(uri_records, is_dir=True)
+            file_tags, file_abs = (
+                ([], None) if directories_only else extract_entry_tags(uri_records, is_dir=False)
             )
+            dir_match = required_tags.issubset(dir_tags)
+            file_match = (not directories_only) and required_tags.issubset(file_tags)
             if (not dir_match and not file_match) or (
                 not dir_match and not show_all_hidden and name.startswith(".")
             ):
                 continue
-            if (
-                pattern is not None
-                and not show_all_hidden
-                and any(part.startswith(".") for part in rel_path.split("/"))
-            ):
-                continue
-            candidates.append((candidate_uri, rel_path))
+            candidates.append((candidate_uri, rel_path, dir_tags, file_tags, file_abs))
 
         if not candidates:
             return [], False
@@ -1558,8 +1527,10 @@ class _OpsMixin:
         if not permitted:
             return [], False
 
-        async def _hydrate(item: tuple[str, str]) -> Optional[Dict[str, Any]]:
-            candidate_uri, rel_path = item
+        async def _hydrate(
+            item: tuple[str, str, List[str], List[str], Optional[str]],
+        ) -> Optional[Dict[str, Any]]:
+            candidate_uri, rel_path, dir_tags, file_tags, file_abs = item
             if not root_is_dir and candidate_uri == normalized_root:
                 raw_stat = root_stat
             else:
@@ -1574,14 +1545,12 @@ class _OpsMixin:
             stat_data = dict(raw_stat) if isinstance(raw_stat, dict) else {}
             is_dir = bool(stat_data.get("isDir", False))
             name = str(stat_data.get("name") or uri_leaf_name(candidate_uri))
-            if (directories_only and not is_dir) or (
-                not is_dir and name.startswith(".") and not show_all_hidden
+            entry_tags = dir_tags if is_dir else file_tags
+            if (
+                (directories_only and not is_dir)
+                or (not is_dir and name.startswith(".") and not show_all_hidden)
+                or not required_tags.issubset(entry_tags)
             ):
-                return None
-            entry_tags, file_abstract = extract_entry_tags(
-                records_by_uri.get(candidate_uri, []), is_dir=is_dir
-            )
-            if not required_tags.issubset(entry_tags):
                 return None
             entry = self._normalize_ls_entry(stat_data)
             permission = permissions[candidate_uri]
@@ -1595,17 +1564,44 @@ class _OpsMixin:
             if include_tags:
                 entry["tags"] = entry_tags
             if abstract_projected and not is_dir and collect_file_abstracts is not None:
-                collect_file_abstracts[candidate_uri] = file_abstract or ""
+                collect_file_abstracts[candidate_uri] = file_abs or ""
             return entry
 
-        hydrated = await bounded_map(permitted, _hydrate, concurrency=FILE_TASK_CONCURRENCY)
-        entries = [e for e in hydrated if e is not None]
+        entries = [
+            e
+            for e in await bounded_map(permitted, _hydrate, concurrency=FILE_TASK_CONCURRENCY)
+            if e is not None
+        ]
         if pattern is not None:
             entries.sort(key=lambda e: _rel_path_sort_key(str(e["uri"]), uri))
         else:
-            entries = _sort_listing_entries(
-                entries, recursive=recursive, sort_by=sort_by, sort_order=sort_order
-            )
+            field = "rel_path" if recursive else "name"
+            desc = sort_order == "desc"
+
+            def _name_key(e: Dict[str, Any]) -> tuple[str, str]:
+                v = str(e.get(field) or e.get("uri") or "")
+                return (v.lower(), v)
+
+            if sort_by in {"name", "mtime"}:
+                ordered: List[Dict[str, Any]] = []
+                for is_dir in (True, False):
+                    grp = [e for e in entries if bool(e.get("isDir", False)) is is_dir]
+                    if sort_by == "mtime":
+                        grp.sort(key=lambda e: _name_key(e)[0])
+                        grp.sort(
+                            key=lambda e: str(e.get("modTime") or e.get("mtime") or ""),
+                            reverse=desc,
+                        )
+                    else:
+                        grp.sort(key=_name_key, reverse=desc)
+                    ordered.extend(grp)
+                entries = ordered
+            else:
+                entries.sort(
+                    key=_name_key
+                    if recursive
+                    else lambda e: (not bool(e.get("isDir", False)), *_name_key(e))
+                )
         if node_limit is None or node_limit <= 0:
             return entries[offset:], False
         return entries[offset : offset + node_limit], len(entries) > offset + node_limit
