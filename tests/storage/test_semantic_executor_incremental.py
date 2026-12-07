@@ -13,13 +13,13 @@ from openviking.storage.abstract_overview import (
     freshness_metadata,
     parse_abstract_overview,
     render_abstract_overview,
+    write_abstract_overview,
 )
 from openviking.storage.errors import LockAcquisitionError
 from openviking.storage.queuefs.semantic_executor import SemanticTreeExecutor
 from openviking.storage.queuefs.semantic_ops.directory_generation import DirectoryGeneration
 from openviking.utils.content_hash import content_md5
 from openviking.utils.ingest_options import IngestOptions
-from openviking.utils.resource_processor import ResourceProcessor
 from openviking_cli.session.user_id import UserIdentifier
 
 
@@ -935,52 +935,46 @@ async def test_semantic_generate_hashes_read_content_when_manifest_md5_is_missin
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "source_format,inherit,independent",
-    [("docx", True, False), ("directory", False, False), ("docx", True, True)],
-)
-async def test_document_source_is_written_to_its_chapters(
-    monkeypatch, source_format, inherit, independent
-):
+@pytest.mark.parametrize("single_document", [True, False])
+async def test_document_source_is_written_only_to_child_abstracts(monkeypatch, single_document):
     root = "viking://resources/doc"
     chapter = f"{root}/chapter"
-    file_uri = f"{chapter}/a.md"
-    link = "https://example.com/docx/doc"
-    nested_source = {"kind": "local", "uri": "/tmp/other.md"}
-    files = {file_uri: "Chapter content"}
-    if independent:
-        files[f"{chapter}/.abstract.md"] = render_abstract_overview(
-            ContextLevel.ABSTRACT, chapter, "Prior summary", {"source": nested_source}
-        )
+    section = f"{chapter}/section"
+    source = {"kind": "http", "uri": "https://example.com/docx/doc"}
     fs = _FakeVikingFS(
         tree={
             root: [{"name": "chapter", "isDir": True}],
-            chapter: [{"name": "a.md", "isDir": False}],
+            chapter: [{"name": "section", "isDir": True}],
+            section: [{"name": "body.md", "isDir": False}],
         },
-        file_contents=files,
+        file_contents={f"{section}/body.md": "Section content"},
     )
     monkeypatch.setattr("openviking.storage.queuefs.semantic_executor.get_viking_fs", lambda: fs)
-    source = ResourceProcessor._semantic_source_metadata(
-        path=link, prepared_resource=None, source_format=source_format
-    )
+    ctx = RequestContext(user=UserIdentifier("acc1", "user1"), role=Role.USER)
     executor = SemanticTreeExecutor(
         processor=_FakeProcessor(fs),
         context_type="resource",
         max_concurrent_llm=2,
-        ctx=RequestContext(user=UserIdentifier("acc1", "user1"), role=Role.USER),
-        source=source,
+        ctx=ctx,
+        source={**source, "scope": "document"} if single_document else source,
         generation_trigger="resource_ingest",
     )
 
     await executor.run(root)
+    await write_abstract_overview(
+        viking_fs=fs, dir_uri=section, abstract="Refreshed", overview="Updated overview", ctx=ctx
+    )
 
-    root_meta = parse_abstract_overview(await fs.read_file(f"{root}/.abstract.md")).metadata
-    child_meta = parse_abstract_overview(await fs.read_file(f"{chapter}/.abstract.md")).metadata
-    assert root_meta["source"] == {"kind": "http", "uri": link}
-    expected_source = nested_source if independent else root_meta["source"] if inherit else None
-    assert child_meta.get("source") == expected_source
-    assert child_meta["directory"] == f"{chapter}/"
-    assert await fs.read_file(file_uri) == "Chapter content"
+    assert parse_abstract_overview(await fs.read_file(f"{root}/.abstract.md")).metadata[
+        "source"
+    ] == (source)
+    for directory in (chapter, section):
+        abstract = parse_abstract_overview(await fs.read_file(f"{directory}/.abstract.md"))
+        overview = parse_abstract_overview(await fs.read_file(f"{directory}/.overview.md"))
+        assert abstract.metadata.get("source") == (source if single_document else None)
+        assert abstract.metadata["directory"] == f"{directory}/"
+        assert "source" not in overview.metadata
+    assert await fs.read_file(f"{section}/body.md") == "Section content"
 
 
 @pytest.mark.asyncio

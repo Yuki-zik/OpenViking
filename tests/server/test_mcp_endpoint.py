@@ -772,64 +772,22 @@ async def test_find_tool_inlines_visible_content_when_requested(service, monkeyp
     assert "Use the read tool" not in result
 
 
-async def test_find_mcp_media_sources_and_content_status(service, monkeypatch):
-    from openviking.core.context import ContextLevel
-    from openviking.storage.abstract_overview import render_abstract_overview
-
-    doc = "viking://resources/Work_With_Agents"
-    chapter = f"{doc}/launch"
-    nested = f"{chapter}/tools"
-    text_uri = f"{nested}/tools_03.md"
-    empty_uri = f"{chapter}/empty.md"
-    failed_uri = f"{chapter}/failed.md"
-    image_uri = f"{nested}/banner.PNG"
-    local_dir = f"{doc}/local"
-    local_uri = f"{local_dir}/notes.md"
-    link = "https://example.com/docx/work-with-agents"
-    summaries = {
-        doc: {"source": {"kind": "http", "uri": link}},
-        chapter: {},
-        nested: {},
-        local_dir: {"source": {"kind": "local", "uri": "/tmp/notes.md"}},
-    }
-    visible = {
-        **{
-            f"{directory}/.abstract.md": render_abstract_overview(
-                ContextLevel.ABSTRACT, directory, "Summary", metadata
-            )
-            for directory, metadata in summaries.items()
-        },
-        text_uri: "Complete Markdown body.",
-        empty_uri: "",
-        local_uri: "Local notes.",
-    }
-    png = b"\x89PNG\r\n\x1a\n" + bytes(56)
-    reads = []
-
-    async def read_visible(uri, ctx, *, user_settings=None, acl_checked=False):
-        reads.append(uri)
-        if uri == image_uri:
-            return png.decode("latin-1")
-        if uri not in visible:
-            raise NotFoundError(uri, "file")
-        return visible[uri]
-
+async def test_find_mcp_references_images_without_reading_them(service, monkeypatch):
+    text_uri = "viking://resources/document/section.md"
+    image_uri = "viking://resources/document/banner.PNG"
     hits = [
-        SimpleNamespace(uri=uri, abstract=abstract, score=score)
-        for uri, abstract, score in (
-            (text_uri, "Tools summary", 0.91),
-            (image_uri, "Launch banner", 0.86),
-            (empty_uri, "Empty file", 0.8),
-            (failed_uri, "Unavailable", 0.77),
-            (local_uri, "Local import", 0.75),
-        )
+        SimpleNamespace(uri=text_uri, abstract="Section summary", score=0.91),
+        SimpleNamespace(uri=image_uri, abstract="Document banner", score=0.86),
     ]
     monkeypatch.setattr(
         service.search,
         "find",
         AsyncMock(return_value=SimpleNamespace(resources=hits, memories=[], skills=[])),
     )
-    monkeypatch.setattr(service.fs, "read_visible", read_visible)
+    text_read = AsyncMock(return_value={text_uri: "Complete Markdown body."})
+    monkeypatch.setattr(service.fs, "read_visible_many", text_read)
+
+    png = b"\x89PNG\r\n\x1a\n" + bytes(56)
     binary_read = AsyncMock(side_effect=lambda *args, **kwargs: png)
     monkeypatch.setattr(service.fs, "read_file_bytes", binary_read)
     monkeypatch.setattr(
@@ -839,31 +797,22 @@ async def test_find_mcp_media_sources_and_content_status(service, monkeypatch):
     )
 
     async with create_connected_server_and_client_session(mcp_endpoint.mcp) as client:
-        summary = await client.call_tool("find", arguments={"query": "launch"})
-        assert not summary.isError
-        summary_text = summary.content[0].text
-        assert summary_text.count("content_status: not_requested") == len(hits)
-        assert summary_text.count(f"source.uri: {link}") == 4
-        assert set(reads) == {f"{directory}/.abstract.md" for directory in summaries}
-
-        reads.clear()
-        request = {"query": "launch", "read_content": True}
+        request = {"query": "document", "read_content": True}
         result = await client.call_tool("find", arguments=request)
         assert not result.isError
         assert len(result.content) == 1
-        output = result.content[0].text
-        assert "content_status: complete\n    content:\nComplete Markdown body." in output
-        assert "mimeType: image/png\n    content_status: skipped_media" in output
-        assert "Launch banner" in output
-        assert f"Unavailable\n    source.uri: {link}\n    content_status: read_failed" in output
-        assert f"Empty file\n    source.uri: {link}\n    content_status: complete" in output
-        assert output.count(f"source.uri: {link}") == 4
-        assert reads.count(f"{doc}/.abstract.md") == 1
+        assert result.content[0].text == (
+            f"Found 2 item(s):\n\n- [resource 91%] {text_uri} tags=[]\n"
+            "    Section summary\n\n    Complete Markdown body.\n"
+            f"- [resource 86%] {image_uri} tags=[]\n"
+            "    Document banner\n    mimeType: image/png\n"
+            "    Use the read tool to view this image."
+        )
+        text_read.assert_awaited_once_with([text_uri], ctx=DEFAULT_CTX, acl_checked=True)
 
         png += bytes(256 * 1024)
         larger = await client.call_tool("find", arguments=request)
-        assert larger.content[0].text == output
-        assert image_uri not in reads
+        assert larger.content == result.content
         binary_read.assert_not_awaited()
 
         image = await client.call_tool("read", arguments={"uris": [image_uri]})

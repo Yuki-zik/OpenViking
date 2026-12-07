@@ -528,7 +528,7 @@ async def write_abstract_overview(
     lock: Optional[Dict[str, Any]] = None,
     log_prefix: str = "[Semantic]",
     existing_raw: Optional[Mapping[int, str | bytes]] = None,
-    inherit_source: bool = False,
+    abstract_source: Optional[Mapping[str, str]] = None,
 ) -> AbstractOverviewWriteResult:
     """Render and atomically write sidecars while preserving source metadata.
 
@@ -580,14 +580,10 @@ async def write_abstract_overview(
                 merged_metadata["maintenance"] = "manual"
                 if abstract is not None:
                     abstract = existing_abstract.body.strip()
-        for existing in (existing_overview, existing_abstract):
-            if (
-                existing
-                and "source" in existing.metadata
-                and (inherit_source or "source" not in merged_metadata)
-            ):
-                merged_metadata["source"] = existing.metadata["source"]
-                break
+        if existing_overview and "source" in existing_overview.metadata:
+            merged_metadata.setdefault("source", existing_overview.metadata["source"])
+        if existing_abstract and "source" in existing_abstract.metadata:
+            abstract_source = existing_abstract.metadata["source"]
 
         # A refresh consumes only the counter observed when that refresh
         # started. Changes arriving during generation remain pending.
@@ -621,8 +617,11 @@ async def write_abstract_overview(
             if overview is not None
             else None
         )
+        abstract_metadata = merged_metadata
+        if abstract_source is not None and "source" not in merged_metadata:
+            abstract_metadata = {**merged_metadata, "source": abstract_source}
         rendered_abstract = (
-            render_abstract_overview(ContextLevel.ABSTRACT, dir_uri, abstract, merged_metadata)
+            render_abstract_overview(ContextLevel.ABSTRACT, dir_uri, abstract, abstract_metadata)
             if abstract is not None
             else None
         )
@@ -669,70 +668,6 @@ async def read_sidecar_if_exists(
         if is_not_found_error(exc):
             return None
         raise
-
-
-async def update_document_source(
-    *,
-    viking_fs: Any,
-    root_uri: str,
-    directories: Sequence[str],
-    source: Mapping[str, str],
-    ctx: Optional[RequestContext],
-    lease_ref: Optional[Dict[str, Any]],
-) -> None:
-    """Update chapter copies on reimport without regenerating summaries or vectors."""
-    root_uri = root_uri.rstrip("/")
-    levels = (
-        (ContextLevel.OVERVIEW, ".overview.md"),
-        (ContextLevel.ABSTRACT, ".abstract.md"),
-    )
-
-    async def read_documents(
-        directory: str,
-    ) -> list[tuple[ContextLevel, str, AbstractOverviewDocument]]:
-        documents = []
-        for level, name in levels:
-            uri = f"{directory}/{name}"
-            document = await _read_existing_document(viking_fs, uri, ctx)
-            if document is not None and document.metadata.get("directory") == f"{directory}/":
-                documents.append((level, uri, document))
-        return documents
-
-    root_documents = await read_documents(root_uri)
-    previous = next(
-        (
-            doc.metadata["source"]
-            for _, _, doc in reversed(root_documents)
-            if "source" in doc.metadata
-        ),
-        None,
-    )
-    if not root_documents or previous == source:
-        return
-
-    async def replace_source(
-        directory: str, documents: list[tuple[ContextLevel, str, AbstractOverviewDocument]]
-    ) -> None:
-        for level, uri, doc in documents:
-            if doc.metadata.get("source") != source:
-                metadata = {**doc.metadata, "source": dict(source)}
-                rendered = render_abstract_overview(level, directory, doc.body, metadata)
-                await viking_fs.write_file(uri, rendered, ctx=ctx, lease_ref=lease_ref)
-
-    boundaries: list[str] = []
-    for path in sorted(directories):
-        directory = f"{root_uri}/{path}"
-        if any(directory.startswith(boundary + "/") for boundary in boundaries):
-            continue
-        documents = await read_documents(directory)
-        if any(
-            doc.metadata.get("source") not in (None, previous, source) for _, _, doc in documents
-        ):
-            boundaries.append(directory)
-        else:
-            await replace_source(directory, documents)
-    # Updating the root last keeps the old origin available for a retry.
-    await replace_source(root_uri, root_documents)
 
 
 async def plan_abstract_overview_refresh(

@@ -32,7 +32,6 @@ from openviking.resource.processing_mode import (
 )
 from openviking.server.identity import RequestContext
 from openviking.service.task_tracker_concurrency import run_to_completion
-from openviking.storage.abstract_overview import update_document_source
 from openviking.storage.acl import AclAction, AclSpec, AclUpdate
 from openviking.storage.catalog import (
     ITEM_ATTRS_OMITTED,
@@ -671,25 +670,6 @@ class ResourceProcessor:
                     artifact_ref=artifact_ref,
                     target=target,
                 )
-                if (
-                    target_preexisting
-                    and not root_is_file
-                    and plan_processing_mode != VECTORS_ONLY
-                    and source_metadata
-                    and source_metadata.get("scope") == "document"
-                ):
-                    await update_document_source(
-                        viking_fs=fs,
-                        root_uri=root_uri,
-                        directories=[
-                            path
-                            for path, entry in rnfv.new.entries.items()
-                            if path and entry.is_dir
-                        ],
-                        source={"kind": source_metadata["kind"], "uri": source_metadata["uri"]},
-                        ctx=ctx,
-                        lease_ref=lease_ref,
-                    )
         except Exception as exc:
             ResourceIngestionEventDataSource.record_stage(
                 stage="content_commit",
@@ -1307,6 +1287,28 @@ class ResourceProcessor:
             prepared_artifact_ref = artifact_ref.to_dict() if artifact_ref is not None else None
             if prepared_artifact_ref is not None and artifact_ref.backend == "local":
                 prepared_artifact_ref["resource_rel"] = local_artifact_doc_rel
+            semantic_source = self._semantic_source_metadata(
+                path=path,
+                prepared_resource=prepared_resource,
+                source_format=parse_result.source_format,
+            )
+            if (
+                semantic_source["kind"] in {"http", "feishu"}
+                and semantic_source["uri"].startswith(("http://", "https://"))
+                and parse_result.source_format
+                not in {
+                    None,
+                    "",
+                    "directory",
+                    "repository",
+                    "file",
+                    "unknown",
+                    "image",
+                    "audio",
+                    "video",
+                }
+            ):
+                semantic_source["scope"] = "document"
             prepared = {
                 "root_uri": root_uri,
                 "temp_uri": temp_uri or parse_result.temp_dir_path,
@@ -1325,11 +1327,7 @@ class ResourceProcessor:
                 "context_update_plan": (
                     context_update_plan.to_dict() if context_update_plan is not None else None
                 ),
-                "semantic_source": self._semantic_source_metadata(
-                    path=path,
-                    prepared_resource=prepared_resource,
-                    source_format=parse_result.source_format,
-                ),
+                "semantic_source": semantic_source,
             }
             if defer_post_processing:
                 result["_post_process"] = prepared
@@ -1666,12 +1664,14 @@ class ResourceProcessor:
         prepared_resource: Optional["LocalResource"],
         source_format: Optional[str],
     ) -> Dict[str, str]:
-        """Mark document origins that can also be written to their chapters."""
+        """Return the stable origin metadata carried only by the import root."""
 
         if prepared_resource is not None:
-            kind = str(prepared_resource.source_type)
-            path = str(prepared_resource.original_source)
-        elif source_format == "repository":
+            return {
+                "kind": str(prepared_resource.source_type),
+                "uri": str(prepared_resource.original_source),
+            }
+        if source_format == "repository":
             kind = "git"
         elif path.startswith(("http://", "https://")):
             kind = "http"
@@ -1679,14 +1679,7 @@ class ResourceProcessor:
             kind = "git"
         else:
             kind = "local"
-        source = {"kind": kind, "uri": str(path)}
-        if (
-            kind in {"http", "feishu"}
-            and path.startswith(("http://", "https://"))
-            and source_format not in {None, "", "directory", "repository", "file", "unknown"}
-        ):
-            source["scope"] = "document"
-        return source
+        return {"kind": kind, "uri": str(path)}
 
     async def _enqueue_index_actions(
         self,
