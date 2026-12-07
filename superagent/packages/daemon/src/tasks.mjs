@@ -451,11 +451,15 @@ export class TaskManager {
   }
 
   // Tasks asked in a thread, any round, the latest first: the exact signal
-  // reaches past the working set.
-  threadTasks(chatId, threadId) {
+  // reaches past the working set. A thread opened on a chat message counts
+  // that message as its own: the root arrived without a thread id, so a task
+  // it asked records only the message.
+  threadTasks(chatId, threadId, threadRootId = null) {
     if (!chatId || !threadId) return [];
-    return this.db.prepare(`SELECT task_id, MAX(opened_at_ms) AS at FROM task_rounds WHERE origin_chat = ? AND origin_thread = ?
-      GROUP BY task_id ORDER BY at DESC LIMIT ?`).all(chatId, threadId, THREAD_TASKS).map((row) => row.task_id);
+    return this.db.prepare(`SELECT task_id, MAX(opened_at_ms) AS at FROM task_rounds WHERE origin_chat = ?
+      AND (origin_thread = ? OR (origin_thread IS NULL AND ? IS NOT NULL AND origin_message = ?))
+      GROUP BY task_id ORDER BY at DESC LIMIT ?`).all(chatId, threadId, threadRootId, threadRootId, THREAD_TASKS)
+      .map((row) => row.task_id);
   }
 
   // One round of a task (its current one by default): where it was asked and
@@ -658,7 +662,7 @@ export class TaskManager {
     // this line replies to and those asked in its thread, however long ago.
     const pool = this.workingSet();
     const known = new Set(pool.map((task) => task.id));
-    for (const id of [replyTask, ...this.threadTasks(event.chatId, event.threadId)]) {
+    for (const id of [replyTask, ...this.threadTasks(event.chatId, event.threadId, event.threadRootId)]) {
       if (!id || known.has(id)) continue;
       const task = this.get(id);
       if (task) { pool.push(task); known.add(id); }
@@ -671,7 +675,8 @@ export class TaskManager {
       const sameChat = asked.some((round) => round.origin_chat && round.origin_chat === event.chatId);
       if (!owner && !sameChat && replyTask !== task.id) continue;
       if (replyTask === task.id) add(task, 'replies to its message', 5);
-      if (event.threadId && asked.some((round) => round.origin_chat === event.chatId && round.origin_thread === event.threadId)) {
+      if (event.threadId && asked.some((round) => round.origin_chat === event.chatId && (round.origin_thread === event.threadId
+        || (!round.origin_thread && event.threadRootId && round.origin_message === event.threadRootId)))) {
         add(task, 'same thread', 4);
       }
       if (task.status === 'waiting' && current.requester_id === event.senderId && current.origin_scope === event.scopeKey) {
